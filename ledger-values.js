@@ -18,6 +18,12 @@ export function name(value, label, optional = false) {
   return result;
 }
 
+export function ledgerNote(value) {
+  const note = String(value ?? '').normalize('NFC').trim();
+  requireValue(note.length <= 500, 'নোট ৫০০ অক্ষরের মধ্যে লিখুন।');
+  return note;
+}
+
 export function date(value) {
   const time = Date.parse(value);
   requireValue(typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)

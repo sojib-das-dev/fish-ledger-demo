@@ -10,7 +10,11 @@ const icons = {
   edit: 'M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M10 14l1-4 7-7 3 3-7 7-4 1Z',
   check: 'm5 12 4 4L19 6',
   chevron: 'm9 5 7 7-7 7',
+  back: 'm12 5-7 7 7 7M5 12h14',
+  plus: 'M5 12h14M12 5v14',
+  eye: 'M2 12s3.6-6 10-6 10 6 10 6-3.6 6-10 6S2 12 2 12Zm13 0a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z',
   phone: 'M5 4h4l2 5-3 2c1 2 3 4 5 5l2-3 5 2v4c0 1-1 2-2 2C10 21 3 14 3 6c0-1 1-2 2-2Z',
+  'add-user': 'M15 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2m17-15v6m-3-3h6M12.5 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 0 1 7 0Z',
   trash: 'M4 7h16M9 7V4h6v3m3 0-1 13H7L6 7m4 4v5m4-5v5',
   download: 'M12 3v12m-4-4 4 4 4-4M4 16v4h16v-4',
 };
@@ -23,12 +27,17 @@ const record = byId('record-form');
 const buyerInput = byId('buyer-input');
 const options = byId('buyer-options');
 const dateInput = byId('day');
+const duesDesktopDay = byId('dues-desktop-day');
+const debtDayInput = byId('debt-day');
 const status = byId('entry-status');
 const updateForm = byId('update-form');
 const deleteDialog = byId('delete-dialog');
 const deleteNo = byId('delete-cancel');
 const deleteYes = byId('delete-submit');
+const debtDialog = byId('debt-dialog');
+const debtForm = byId('debt-form');
 const numbers = new Intl.NumberFormat('bn-BD', { maximumFractionDigits: 3 });
+const percentages = new Intl.NumberFormat('bn-BD', { style: 'percent', maximumFractionDigits: 1 });
 const dates = new Intl.DateTimeFormat('bn-BD', { dateStyle: 'long', timeZone: 'UTC' });
 const money = (amount) => (amount < 0 ? '−' : '') + '৳' + numbers.format(Math.abs(amount) / 100);
 const quantity = (grams) => numbers.format(grams / 1000);
@@ -40,11 +49,11 @@ const label = (buyer) => buyer.name + ' - ' + buyer.market;
 const buyerLabel = (buyer) => '<span class="buyer-label">' + escape(buyer.name) + ' - <strong>' + escape(buyer.market) + '</strong></span>';
 const matches = (buyer, term) => term.trim().normalize('NFC').toLowerCase().split(/\s+/)
   .every((word) => (buyer.name + ' ' + buyer.market).toLowerCase().includes(word));
-const emptyData = () => ({ buyers: [], opening: [], entries: [], fish: [], latest: null });
+const emptyData = () => ({ buyers: [], opening: [], fish: [], latest: null, debts: [], totalPayments: 0 });
 const state = {
-  shop: 0, day: '', today: '', duesDay: '', duesMode: 'all', kind: 'sale', view: 'daily',
-  data: emptyData(), buyer: null, expanded: new Set(), paymentBuyer: null, historyBuyer: null,
-  historyDays: new Map(), latestSaleDay: '',
+  shop: 0, day: '', today: '', duesDay: '', debtDay: '', duesMode: 'today', kind: 'sale', view: 'daily',
+  data: emptyData(), buyer: null, historyBuyer: null, duesPayment: null,
+  historyDays: new Map(),
 };
 let suggestionList = [];
 let focusedOption = -1;
@@ -53,12 +62,13 @@ let historyRequest = 0;
 let dialogType = '';
 let updateTarget;
 let deleteTarget;
+let debtTarget;
 let entrySaving = false;
 let toastTimer;
 
 async function api(path, body, method = 'POST') {
   if (document.documentElement.hasAttribute('data-browser-demo')) {
-    const { demoApi } = await import('./demo.js');
+    const { demoApi } = await import('./demo.js?v=ce2b9b9');
     return demoApi(path, body, method);
   }
   const result = await fetch('/api/' + path, body === undefined ? undefined : {
@@ -111,12 +121,12 @@ async function refresh() {
 function renderDashboard() {
   const { buyers } = state.data;
   const sum = (value) => buyers.reduce((total, buyer) => total + value(buyer), 0);
-  byId('total-sales').textContent = money(sum((buyer) => buyer.sales));
-  byId('total-payments').textContent = money(sum((buyer) => buyer.payments));
-  byId('total-dues').textContent = money(sum((buyer) => Math.max(0, buyer.balance)));
+  const receivable = sum((buyer) => Math.max(0, buyer.balance));
+  renderDailyChart(sum((buyer) => buyer.sales), sum((buyer) => buyer.payments), state.data.totalPayments);
   const latest = buyers.find((buyer) => buyer.id === state.data.latest?.buyerId);
   byId('latest-entry').hidden = !latest;
-  byId('latest-entry').textContent = latest ? 'সর্বশেষ এন্ট্রি · ' + label(latest) : '';
+  byId('latest-buyer').textContent = latest?.name ?? '';
+  byId('latest-market').textContent = latest ? ' - ' + latest.market : '';
   const fish = ['ইলিশ', 'রুই', 'কাতলা', 'পাঙাশ', 'চিংড়ি', 'তেলাপিয়া'];
   for (const [id, values] of [
     ['market-names', buyers.map((buyer) => buyer.market)],
@@ -125,29 +135,85 @@ function renderDashboard() {
     byId(id).replaceChildren(...[...new Set(values.map((value) => value.normalize('NFC')))]
       .map((value) => new Option(value)));
   }
-  renderTable('daily');
-  renderTable('dues');
+  renderDues();
+  if (state.view === 'debts') renderDebts(receivable);
 }
 
-const dailyDetail = (item) => item.kind === 'sale'
-  ? '<div class="detail-line"><div><strong>' + escape(item.fish) + '</strong><span> ' + money(item.rate) + ' × ' + quantity(item.grams) + ' কেজি</span> ' +
-    '<button type="button" class="text-button edit-sale" data-action="edit-sale" data-entry="' + item.id +
-    '" aria-label="' + escape(item.fish + ' বিক্রি সংশোধন') + '">সংশোধন</button></div><strong class="detail-amount">' + money(item.amount) + '</strong></div>'
-  : '<div class="detail-line"><span>' + (item.kind === 'opening' ? 'শুরুর বকেয়া' : 'টাকা জমা') + '</span><strong class="detail-amount' +
-    (item.kind === 'payment' ? ' paid' : '') + '">' + money(item.amount) + '</strong></div>';
+function renderDailyChart(sales, payments, totalPayments) {
+  const max = Math.max(1, sales, payments, totalPayments ?? 0);
+  for (const [key, amount] of [['sales', sales], ['payments', payments], ['all-payments', totalPayments]]) {
+    const formatted = amount === undefined ? '—' : money(amount);
+    byId('total-' + key).textContent = formatted;
+    const meter = byId('chart-' + key);
+    meter.max = max;
+    meter.value = amount ?? 0;
+    meter.setAttribute('aria-valuetext', formatted);
+  }
+  byId('daily-chart-date').textContent = state.today ? formatDate(state.today) : '';
+  const difference = payments - sales;
+  const comparison = difference > 0 ? 'বিক্রির তুলনায় জমা বেশি' :
+    difference < 0 ? 'বিক্রির তুলনায় জমা কম' : 'বিক্রি ও জমা সমান';
+  byId('chart-difference-label').textContent = sales ? comparison : 'বিক্রি শূন্য, শতকরা তফাত নেই';
+  byId('chart-difference-percent').textContent = sales ? percentages.format(Math.abs(difference) / sales) : '—';
+  byId('chart-difference').toggleAttribute('data-shortfall', sales > 0 && difference < 0);
+}
+
+function renderDebts(receivable) {
+  if (!state.debtDay) return;
+  const debts = state.data.debts ?? [];
+  const total = debts.reduce((sum, item) => sum + item.amount, 0);
+  const difference = receivable - total;
+  const today = state.debtDay === state.today;
+  byId('debts-title').textContent = today ? 'আজকের দেনা' : 'নির্বাচিত দিনের দেনা';
+  byId('debts-date').textContent = formatDate(state.debtDay);
+  byId('debts-today').hidden = today;
+  byId('add-debt').hidden = !today;
+  byId('debt-total-label').textContent = today ? 'আজকের মোট দেনা' : 'ওই দিনের মোট দেনা';
+  byId('debt-total').textContent = money(total);
+  byId('debt-receivable').textContent = money(receivable);
+  byId('debt-difference').textContent = money(difference);
+  byId('debt-difference').toggleAttribute('data-negative', difference < 0);
+  byId('debt-rows').innerHTML = debts.map((item) => {
+    const creditor = escape(item.name);
+    const noteButton = item.note?.trim() ? '<button type="button" class="action-button debt-note-button" aria-label="' +
+      creditor + ', দেনার নোট দেখুন">' + icon('eye') + '</button>' : '';
+    return '<li class="debt-row" data-debt-id="' + item.id + '">' +
+      '<button type="button" class="debt-edit" aria-label="' + creditor + ', ' + money(item.amount) + ', দেনা সংশোধন"><span>' +
+      creditor + '</span><strong>' + money(item.amount) + '</strong>' + icon('edit') + '</button>' + noteButton +
+      '<button type="button" class="action-button danger-outline debt-remove" aria-label="' + creditor + ', দেনা মুছুন">' +
+      icon('trash') + '</button></li>';
+  }).join('') || '<li class="empty">এই তারিখে কোনো দেনা যোগ করা হয়নি।</li>';
+}
+
+function openDebt(item) {
+  if (!state.shop || (!item && state.debtDay !== state.today)) return;
+  debtTarget = { id: item?.id, day: state.debtDay, shop: state.shop };
+  debtForm.reset();
+  if (item) {
+    debtForm.elements.name.value = item.name;
+    debtForm.elements.amount.value = item.amount / 100;
+    debtForm.elements.note.value = item.note ?? '';
+  }
+  byId('debt-dialog-title').textContent = item ? 'দেনা সংশোধন করুন' : 'নতুন দেনা যোগ করুন';
+  byId('debt-dialog-date').textContent = formatDate(debtTarget.day);
+  report(byId('debt-status'), '');
+  debtDialog.showModal();
+  debtForm.elements[item ? 'amount' : 'name'].focus();
+}
 
 function historyDetail(item) {
   const sale = item.kind === 'sale';
-  const title = sale ? item.fish : item.kind === 'payment' ? 'টাকা জমা' : 'শুরুর বকেয়া';
+  const title = sale ? item.fish || 'মাছ বিক্রি' : item.kind === 'payment' ? 'টাকা জমা' : 'শুরুর বকেয়া';
   const amount = sale ? ' - ' + numbers.format(item.rate / 100) + ' × ' + quantity(item.grams) +
     '<span class="transaction-unit"> কেজি</span> = ' : ' ';
   const actions = item.kind === 'opening' ? '' : '<span class="transaction-actions"><button type="button" class="edit-chip" data-action="edit-entry" data-entry="' +
-    item.id + '" aria-label="' + escape(title + ' সংশোধন') + '">সংশোধন</button>' + (sale ?
-    '<button type="button" class="edit-chip danger-outline" data-action="delete-sale" data-entry="' +
-    item.id + '" aria-label="' + escape(title + ' মুছুন') + '">মুছুন</button>' : '') + '</span>';
+    item.id + '" aria-label="' + escape(title + ' সংশোধন') + '">সংশোধন</button>' +
+    '<button type="button" class="edit-chip danger-outline" data-action="delete-entry" data-entry="' +
+    item.id + '" aria-label="' + escape(title + ' মুছুন') + '">মুছুন</button></span>';
+  const note = item.kind === 'opening' && item.note ? '<span class="opening-note">' + escape(item.note) + '</span>' : '';
   return '<div class="transaction-row">' + actions + '<span class="transaction-detail"><strong>' + escape(title) + '</strong>' + amount +
     '<strong class="' + (item.kind === 'payment' ? 'paid' : '') + '">' + money(item.amount) +
-    '</strong></span></div>';
+    '</strong>' + note + '</span></div>';
 }
 
 function closingBalance(balance) {
@@ -193,64 +259,42 @@ function renderDues() {
     todayOnly ? 'আজকের লেনদেনে বাকি আছে এমন পাইকার নেই।' : 'এখনো কোনো পাইকার যোগ করা হয়নি।') + '</li>';
 }
 
-function renderTable(view) {
-  if (view === 'dues') return renderDues();
-  const focused = state.paymentBuyer !== null;
-  const source = state.data.buyers.filter((buyer) => {
-    if (focused) return buyer.id === state.paymentBuyer;
-    return buyer.activity;
-  });
-  const rows = focused ? source : source.filter((buyer) => matches(buyer, byId(view + '-search').value));
-  byId('daily-search-box').hidden = focused;
-  byId('show-all-buyers').hidden = !focused;
-  byId(view + '-count').textContent = numbers.format(rows.length) + ' জন পাইকার';
-  byId(view + '-rows').innerHTML = rows.map((buyer) => {
-    const open = state.expanded.has(buyer.id);
-    const name = '<button type="button" class="buyer-button" data-action="expand" data-buyer="' + buyer.id + '"' +
-      ' aria-expanded="' + open + '">' + icon('chevron') +
-      buyerLabel(buyer) + '</button>';
-    const balances = '<td role="cell">' + money(buyer.previous) + '</td><td role="cell">' + money(buyer.sales) +
-      '</td><td role="cell" class="paid">' + money(buyer.payments) + '</td><td role="cell">' + badge(buyer.balance) + '</td>';
-    const entries = open ? state.data.entries.filter((item) => item.buyerId === buyer.id).map(dailyDetail).join('') : '';
-    const detail = open ? '<tr role="row" class="details"><td role="cell" colspan="5">' +
-      (entries || '<p class="detail-empty">এই তারিখে এই পাইকারের বিক্রি বা জমা নেই।</p>') +
-      '<div class="detail-actions">' + paymentButton(buyer) + '<button type="button" class="action-button" data-action="history" data-buyer="' +
-      buyer.id + '">' + icon('grid') + 'পুরো হিসাব দেখুন</button></div>' + closingBalance(buyer.balance) + '</td></tr>' : '';
-    return '<tr role="row" class="buyer-row"><td role="cell" class="buyer-cell">' + name + '</td>' + balances + '</tr>' + detail;
-  }).join('') || '<tr role="row" class="empty-row"><td role="cell" class="empty" colspan="5">' +
-    (source.length ? 'মিলে যায় এমন পাইকার পাওয়া যায়নি।' : 'আজ বিক্রি বা জমার এন্ট্রি নেই।') + '</td></tr>';
-}
-
 function changeDashboardDay(day) {
-  if (state.day === day) return;
+  if (state.day === day) {
+    if (state.view === 'debts') renderDashboard();
+    return;
+  }
   state.day = day;
   state.data = emptyData();
-  state.expanded.clear();
-  if (state.paymentBuyer !== null) state.expanded.add(state.paymentBuyer);
   renderDashboard();
-  refresh();
+  return refresh();
 }
 
 function changeView(view) {
+  state.duesPayment = null;
   state.view = view;
   const heads = {
     daily: ['দিনের হিসাব', 'মাছ বিক্রি, জমা ও পাওনা এক জায়গায়'],
     dues: ['বাকি তালিকা', 'নাম, বাজার বা পাওনার অঙ্ক দিয়ে পাইকার খুঁজুন'],
     history: ['পাইকারের হিসাব', 'পুরোনো বিক্রি, জমা ও দিনের শেষের বাকি'],
+    debts: ['দেনা সমূহ', 'তারিখ ধরে দেনা ও পাওনার তফাত দেখুন'],
   };
   byId('page-title').textContent = heads[view][0];
   byId('page-subtitle').textContent = heads[view][1];
   dateInput.closest('label').hidden = view !== 'dues' || state.duesMode !== 'all';
+  duesDesktopDay.value = state.duesMode === 'all' ? state.duesDay : state.today;
+  const navView = view === 'history' ? 'dues' : view;
   document.querySelectorAll('[data-view]').forEach((button) => {
-    if (button.dataset.view === view) button.setAttribute('aria-current', 'page');
+    if (button.dataset.view === navView) button.setAttribute('aria-current', 'page');
     else button.removeAttribute('aria-current');
-    byId(button.dataset.view).hidden = button.dataset.view !== view;
   });
+  for (const name of Object.keys(heads)) byId(name).hidden = name !== view;
   if (view === 'history') {
     renderHistoryBuyers();
     renderHistory();
   } else {
-    changeDashboardDay(view === 'daily' || state.duesMode === 'today' ? state.today : state.duesDay);
+    const day = view === 'debts' ? state.debtDay : view === 'dues' && state.duesMode === 'all' ? state.duesDay : state.today;
+    return changeDashboardDay(day);
   }
 }
 
@@ -261,18 +305,20 @@ function renderHistoryBuyers() {
     (buyer.id === state.historyBuyer) + '">' + buyerLabel(buyer) + '</button>').join('') || '<p class="empty">কোনো পাইকার পাওয়া যায়নি।</p>';
 }
 
-function showHistoryDay(keepOpen = false) {
+function showHistoryDay(openDays = new Set()) {
   const selected = byId('history-day').value;
-  const day = selected || state.latestSaleDay || [...state.historyDays.keys()].at(-1);
-  const group = state.historyDays.get(day);
-  const entryRows = group?.items.filter((item) => item.kind !== 'payment').map(historyDetail).join('');
+  const days = selected
+    ? [...state.historyDays.keys()].filter((day) => day === selected)
+    : [...state.historyDays.keys()].slice(-4);
   byId('clear-history-day').hidden = !selected;
-  byId('history-detail').innerHTML = group
-    ? '<details class="history-day"' + (selected || keepOpen ? ' open' : '') + '><summary>' +
-      icon('chevron') + '<time datetime="' + day + '">' + formatDate(day) + '</time></summary>' +
-      '<div class="history-lines">' + entryRows + historyTotals(group) + '</div></details>'
-    : '<p class="empty">' + (selected ? 'এই তারিখে এই পাইকারের কোনো লেনদেন নেই।' :
-      'এই পাইকারের কোনো মাছ বিক্রির এন্ট্রি নেই। অন্য লেনদেন দেখতে তারিখ বাছুন।') + '</p>';
+  byId('history-detail').innerHTML = days.map((day) => {
+    const group = state.historyDays.get(day);
+    const entryRows = group.items.filter((item) => item.kind !== 'payment').map(historyDetail).join('');
+    return '<details class="history-day" data-day="' + day + '"' + (selected || openDays.has(day) ? ' open' : '') +
+      '><summary>' + icon('chevron') + '<time datetime="' + day + '">' + formatDate(day) + '</time></summary>' +
+      '<div class="history-lines">' + entryRows + historyTotals(group) + '</div></details>';
+  }).join('') || '<p class="empty">' + (selected ? 'এই তারিখে এই পাইকারের কোনো লেনদেন নেই।' :
+    'এই পাইকারের কোনো লেনদেন নেই।') + '</p>';
 }
 
 function renderBuyerPhone(buyer) {
@@ -287,12 +333,12 @@ function renderBuyerPhone(buyer) {
 
 async function renderHistory(keepOpen = false) {
   const node = byId('history-detail');
+  const openDays = new Set(keepOpen ? Array.from(node.querySelectorAll('.history-day[open]'), (detail) => detail.dataset.day) : []);
   const id = state.historyBuyer;
   const request = ++historyRequest;
   const buyer = state.data.buyers.find((item) => item.id === id);
   byId('history').toggleAttribute('data-buyer-selected', Boolean(buyer));
   state.historyDays = new Map();
-  state.latestSaleDay = '';
   byId('history-toolbar').hidden = !buyer;
   byId('delete-buyer').hidden = !buyer;
   byId('history-buyer-name').innerHTML = buyer ? buyerLabel(buyer) : '';
@@ -313,12 +359,9 @@ async function renderHistory(keepOpen = false) {
       balance += item.kind === 'payment' ? -item.amount : item.amount;
       if (item.kind === 'opening') group.previous += item.amount;
       if (item.kind === 'payment') group.payments += item.amount;
-      if (item.kind === 'sale') {
-        group.sales += item.amount;
-        state.latestSaleDay = item.day;
-      }
+      if (item.kind === 'sale') group.sales += item.amount;
     }
-    showHistoryDay(keepOpen);
+    showHistoryDay(openDays);
   } catch (error) {
     if (request === historyRequest) node.textContent = error.message;
   }
@@ -362,25 +405,18 @@ function syncEntryFields() {
 }
 
 function pickBuyer(buyer) {
+  if (state.kind === 'payment' && state.buyer?.id !== buyer?.id) entry.elements.amount.value = '';
+  if (buyer && state.duesPayment?.buyerId !== buyer.id) state.duesPayment = null;
   state.buyer = buyer ?? null;
   buyerInput.value = buyer ? label(buyer) : '';
   closeSuggestions();
   updateBuyerNote();
   syncEntryFields();
-  if (buyer && state.paymentBuyer !== null && state.paymentBuyer !== buyer.id) {
-    state.paymentBuyer = buyer.id;
-    state.expanded.add(buyer.id);
-    entry.elements.amount.value = '';
-    renderTable('daily');
-  }
 }
 
 function changeKind(kind) {
   state.kind = kind;
-  if (kind !== 'payment' && state.paymentBuyer !== null) {
-    state.paymentBuyer = null;
-    renderTable('daily');
-  }
+  if (kind !== 'payment') state.duesPayment = null;
   document.querySelectorAll('[data-kind]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.kind === kind)));
   byId('sale-fields').hidden = kind !== 'sale';
   byId('amount-fields').hidden = kind === 'sale';
@@ -403,10 +439,10 @@ function previewTotal(form = entry, output = 'preview-total') {
   byId(output).textContent = cents <= 999999999999n ? money(Number(cents)) : '—';
 }
 
-function toggleOpeningDate() {
+function toggleOpeningNote() {
   const show = dialogType === 'opening' || (dialogType === 'buyer' && Boolean(record.elements.openingAmount.value.trim()));
-  byId('opening-day-box').hidden = !show;
-  record.elements.openingDay.required = show;
+  byId('opening-note-box').hidden = !show;
+  record.elements.openingNote.disabled = !show;
 }
 
 function openDialog(type) {
@@ -425,10 +461,10 @@ function openDialog(type) {
     const saved = state.data.opening.find((item) => item.buyerId === state.historyBuyer);
     if (saved) {
       record.elements.openingAmount.value = saved.amount / 100;
-      record.elements.openingDay.value = saved.day;
+      record.elements.openingNote.value = saved.note ?? '';
     }
   }
-  toggleOpeningDate();
+  toggleOpeningNote();
   if (type === 'buyer' && !state.buyer) record.elements.name.value = buyerInput.value;
   byId('record-dialog').showModal();
 }
@@ -456,11 +492,15 @@ function openUpdate(kind, item, buyer) {
 
 function openDelete(resource, id, buyer, item) {
   const wholeBuyer = resource === 'buyers';
-  deleteTarget = { resource, id, shop: state.shop };
-  byId('delete-title').textContent = wholeBuyer ? 'পাইকার মুছবেন?' : 'মাছের এন্ট্রি মুছবেন?';
-  byId('delete-description').textContent = label(buyer) + (wholeBuyer
+  const debt = resource === 'debts';
+  const kind = item?.kind;
+  const payment = kind === 'payment';
+  deleteTarget = { resource, id, kind, shop: state.shop };
+  byId('delete-title').textContent = debt ? 'দেনার এন্ট্রি মুছবেন?' :
+    wholeBuyer ? 'পাইকার মুছবেন?' : payment ? 'টাকা জমার এন্ট্রি মুছবেন?' : 'মাছের এন্ট্রি মুছবেন?';
+  byId('delete-description').textContent = debt ? item.name + ' · ' + money(item.amount) : label(buyer) + (wholeBuyer
     ? '। এই পাইকারের বিক্রি, জমা ও শুরুর বকেয়াও মুছে যাবে।'
-    : ' · ' + item.fish + ' · ' + money(item.amount));
+    : ' · ' + (payment ? 'টাকা জমা' : item.fish || 'মাছ বিক্রি') + ' · ' + money(item.amount));
   deleteNo.disabled = deleteYes.disabled = false;
   report(byId('delete-status'), '');
   deleteDialog.showModal();
@@ -470,11 +510,7 @@ document.addEventListener('click', (event) => {
   if (!event.target.closest('.buyer-wrap')) closeSuggestions();
   const button = event.target.closest('button');
   if (!button) return;
-  if (button.dataset.view) {
-    state.paymentBuyer = null;
-    renderTable('daily');
-    changeView(button.dataset.view);
-  }
+  if (button.dataset.view) changeView(button.dataset.view);
   if (button.dataset.kind) changeKind(button.dataset.kind);
   if (button.dataset.pick !== undefined) {
     pickBuyer(suggestionList[Number(button.dataset.pick)]);
@@ -482,13 +518,6 @@ document.addEventListener('click', (event) => {
     else entry.elements.amount.focus();
   }
   const { action, buyer: id } = button.dataset;
-  if (action === 'expand') {
-    const buyer = Number(id);
-    if (state.expanded.has(buyer)) state.expanded.delete(buyer);
-    else state.expanded.add(buyer);
-    renderTable('daily');
-    document.querySelector('[data-action="expand"][data-buyer="' + buyer + '"]')?.focus();
-  }
   if (action === 'history') {
     if (state.historyBuyer !== Number(id)) byId('history-day').value = '';
     state.historyBuyer = Number(id);
@@ -499,23 +528,21 @@ document.addEventListener('click', (event) => {
   if (action === 'payment') {
     const buyer = state.data.buyers.find((item) => item.id === Number(id));
     if (!buyer) return;
+    const fromDues = state.view === 'dues';
     if (state.kind !== 'payment' || state.buyer?.id !== buyer.id) entry.elements.amount.value = '';
-    state.paymentBuyer = buyer.id;
-    state.expanded.add(buyer.id);
     changeView('daily');
     changeKind('payment');
     pickBuyer(buyer);
-    renderTable('daily');
+    if (fromDues) state.duesPayment = { buyerId: buyer.id };
     entry.elements.amount.focus();
   }
-  if (['edit-sale', 'edit-entry', 'delete-sale'].includes(action)) {
-    const historical = state.view === 'history';
-    const day = historical ? byId('history-day').value || state.latestSaleDay || [...state.historyDays.keys()].at(-1) : state.day;
-    const items = historical ? state.historyDays.get(day)?.items : state.data.entries;
+  if (action === 'edit-entry' || action === 'delete-entry') {
+    const day = button.closest('.history-day')?.dataset.day;
+    const items = state.historyDays.get(day)?.items;
     const item = items?.find((candidate) => candidate.id === Number(button.dataset.entry) && candidate.kind !== 'opening');
-    const buyer = state.data.buyers.find((candidate) => candidate.id === (historical ? state.historyBuyer : item?.buyerId));
+    const buyer = state.data.buyers.find((candidate) => candidate.id === state.historyBuyer);
     if (item && buyer) {
-      if (action === 'delete-sale') openDelete('entries', item.id, buyer, item);
+      if (action === 'delete-entry') openDelete('entries', item.id, buyer, item);
       else openUpdate(item.kind, { ...item, day }, buyer);
     }
   }
@@ -526,6 +553,7 @@ buyerInput.addEventListener('focus', showSuggestions);
 buyerInput.addEventListener('click', () => { if (options.hidden) showSuggestions(); });
 buyerInput.addEventListener('blur', closeSuggestions);
 buyerInput.addEventListener('input', () => {
+  if (state.kind === 'payment' && state.buyer) entry.elements.amount.value = '';
   state.buyer = null;
   updateBuyerNote();
   syncEntryFields();
@@ -563,7 +591,7 @@ entry.addEventListener('submit', async (event) => {
   entrySaving = true;
   syncEntryFields();
   report(status, '');
-  const { shop, day, kind, buyer } = state;
+  const { shop, day, kind, buyer, duesPayment } = state;
   try {
     await api(shopPath('entries', shop), { ...fields, buyerId: buyer.id, day, kind });
     if (state.shop === shop && state.day === day) {
@@ -574,6 +602,13 @@ entry.addEventListener('submit', async (event) => {
       }
       showToast('এন্ট্রি সেভ হয়েছে', label(buyer));
       await refresh();
+      if (kind === 'payment' && duesPayment?.buyerId === buyer.id && state.duesPayment === duesPayment) {
+        await changeView('dues');
+        if (state.view === 'dues') {
+          const row = byId('dues-rows').querySelector('[data-action="payment"][data-buyer="' + buyer.id + '"]');
+          (row || byId('dues-search')).focus();
+        }
+      }
     }
   } catch (error) {
     if (state.shop === shop && state.day === day) report(status, error.message, true);
@@ -585,7 +620,7 @@ entry.addEventListener('submit', async (event) => {
 
 byId('add-buyer').addEventListener('click', () => openDialog('buyer'));
 byId('edit-opening').addEventListener('click', () => openDialog('opening'));
-record.elements.openingAmount.addEventListener('input', toggleOpeningDate);
+record.elements.openingAmount.addEventListener('input', toggleOpeningNote);
 byId('dialog-cancel').addEventListener('click', () => byId('record-dialog').close());
 byId('add-phone').addEventListener('click', () => {
   const buyer = state.data.buyers.find((item) => item.id === state.historyBuyer);
@@ -630,27 +665,33 @@ deleteDialog.addEventListener('cancel', (event) => {
 deleteYes.addEventListener('click', async () => {
   if (!deleteDialog.open || deleteYes.disabled) return;
   const target = deleteTarget;
-  const { resource, id, shop } = target;
+  const { resource, id, kind, shop } = target;
   const wholeBuyer = resource === 'buyers';
+  const debt = resource === 'debts';
   const confirmation = wholeBuyer ? 'CONFIRM' : 'confirm';
   deleteNo.disabled = deleteYes.disabled = true;
   report(byId('delete-status'), '');
   try {
-    await api(shopPath(resource + '/' + id, shop), { confirmation }, 'DELETE');
+    await api(shopPath(resource + '/' + id, shop), { confirmation, kind }, 'DELETE');
     if (wholeBuyer) {
-      state.expanded.delete(id);
       if (state.buyer?.id === id) {
         entry.reset();
         pickBuyer(null);
         previewTotal();
       }
-      if (state.paymentBuyer === id) state.paymentBuyer = null;
       state.historyBuyer = null;
       byId('history-day').value = '';
     }
     deleteDialog.close();
-    if (await refresh()) await renderHistory(!wholeBuyer);
-    showToast(wholeBuyer ? 'পাইকার ও তাঁর হিসাব মুছে দেওয়া হয়েছে।' : 'মাছের এন্ট্রি মুছে দেওয়া হয়েছে।');
+    const refreshed = await refresh();
+    if (debt) {
+      const nextButton = byId('debt-rows').querySelector('.debt-edit');
+      (nextButton || debtDayInput).focus();
+    } else if (refreshed) {
+      await renderHistory(!wholeBuyer);
+    }
+    showToast(debt ? 'দেনার এন্ট্রি মুছে দেওয়া হয়েছে।' : wholeBuyer ? 'পাইকার ও তাঁর হিসাব মুছে দেওয়া হয়েছে।' :
+      kind === 'payment' ? 'টাকা জমার এন্ট্রি মুছে দেওয়া হয়েছে।' : 'মাছের এন্ট্রি মুছে দেওয়া হয়েছে।');
   } catch (error) {
     report(byId('delete-status'), error.message, true);
   } finally {
@@ -668,7 +709,7 @@ byId('download-dues').addEventListener('click', async (event) => {
     const rows = buyers.filter((buyer) => hasOutstandingDues(buyer, todayOnly)).map((buyer) => ({
       name: label(buyer), balance: buyer.balance,
     }));
-    const { downloadDuesPdf } = await import('./dues-pdf.js');
+    const { downloadDuesPdf } = await import('./dues-pdf.js?v=ce2b9b9');
     await downloadDuesPdf(rows, { day, todayOnly });
   } catch (error) {
     report(byId('global-error'), error.message, true);
@@ -688,7 +729,7 @@ record.addEventListener('submit', async (event) => {
       const result = await api(shopPath('buyers'), input);
       if (await refresh()) pickBuyer(state.data.buyers.find((buyer) => buyer.id === result.id));
     } else {
-      await api(shopPath('entries'), { buyerId: state.historyBuyer, day: input.openingDay, amount: input.openingAmount, kind: 'opening' });
+      await api(shopPath('entries'), { buyerId: state.historyBuyer, amount: input.openingAmount, note: input.openingNote, kind: 'opening' });
       if (await refresh()) await renderHistory();
     }
     byId('record-dialog').close();
@@ -699,38 +740,100 @@ record.addEventListener('submit', async (event) => {
   }
 });
 
-dateInput.addEventListener('change', () => {
-  if (!dateInput.value || dateInput.value > state.today) {
-    dateInput.value = state.duesDay;
+function changeDebtDay(day) {
+  if (!day || day > state.today) {
+    debtDayInput.value = state.debtDay;
     report(byId('global-error'), 'আজকের বা আগের একটি তারিখ বাছুন।', true);
     return;
   }
-  state.duesDay = dateInput.value;
+  state.debtDay = debtDayInput.value = day;
+  report(byId('global-error'), '');
+  changeDashboardDay(day);
+}
+
+byId('add-debt').addEventListener('click', () => openDebt());
+debtDayInput.addEventListener('change', () => changeDebtDay(debtDayInput.value));
+byId('debts-today').addEventListener('click', () => {
+  changeDebtDay(state.today);
+  debtDayInput.focus();
+});
+byId('debt-rows').addEventListener('click', (event) => {
+  const button = event.target.closest('button');
+  const row = button?.closest('[data-debt-id]');
+  if (!row) return;
+  const item = state.data.debts?.find((debt) => debt.id === Number(row.dataset.debtId));
+  if (!item) return;
+  if (button.classList.contains('debt-note-button')) {
+    byId('debt-note-creditor').textContent = item.name;
+    byId('debt-note-text').textContent = item.note;
+    byId('debt-note-dialog').showModal();
+  } else if (button.classList.contains('debt-remove')) {
+    openDelete('debts', item.id, null, item);
+  } else {
+    openDebt(item);
+  }
+});
+const debtCancel = byId('debt-cancel');
+const debtSave = debtForm.querySelector('[type="submit"]');
+debtCancel.addEventListener('click', () => debtDialog.close());
+debtDialog.addEventListener('cancel', (event) => {
+  if (debtSave.disabled) event.preventDefault();
+});
+debtForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  if (debtSave.disabled) return;
+  const { id, day, shop } = debtTarget;
+  const fields = Object.fromEntries(new FormData(debtForm));
+  debtSave.disabled = debtCancel.disabled = true;
+  report(byId('debt-status'), '');
+  try {
+    const resource = id ? 'debts/' + id : 'debts';
+    await api(shopPath(resource, shop), { ...fields, day }, id ? 'PATCH' : 'POST');
+    if (state.shop === shop && state.day === day) await refresh();
+    debtDialog.close();
+    if (state.view === 'debts') {
+      const row = id && byId('debt-rows').querySelector('[data-debt-id="' + id + '"] .debt-edit');
+      (row || byId('add-debt')).focus();
+    }
+    showToast(id ? 'দেনা সংশোধন হয়েছে' : 'দেনা সেভ হয়েছে');
+  } catch (error) {
+    report(byId('debt-status'), error.message, true);
+  } finally {
+    debtSave.disabled = debtCancel.disabled = false;
+  }
+});
+
+function changeDuesDate(day) {
+  if (!day || day > state.today) {
+    dateInput.value = state.duesDay;
+    duesDesktopDay.value = state.duesMode === 'all' ? state.duesDay : state.today;
+    report(byId('global-error'), 'আজকের বা আগের একটি তারিখ বাছুন।', true);
+    return;
+  }
+  if (state.duesMode === 'today' && day === state.today) return;
+  state.duesDay = dateInput.value = day;
+  report(byId('global-error'), '');
   report(status, '');
-  changeDashboardDay(state.duesDay);
-});
-byId('daily-search').addEventListener('input', () => renderTable('daily'));
+  changeDuesMode('all');
+}
+
+dateInput.addEventListener('change', () => changeDuesDate(dateInput.value));
+duesDesktopDay.addEventListener('change', () => changeDuesDate(duesDesktopDay.value));
 byId('minimum-due').addEventListener('input', renderDues);
-byId('dues-search').addEventListener('input', () => renderTable('dues'));
-document.querySelectorAll('[data-dues-mode]').forEach((button) => {
-  button.addEventListener('click', () => {
-    state.duesMode = button.dataset.duesMode;
-    document.querySelectorAll('[data-dues-mode]').forEach((option) =>
-      option.setAttribute('aria-pressed', String(option === button)));
-    changeView('dues');
-    renderDues();
-  });
-});
+byId('dues-search').addEventListener('input', renderDues);
+const duesModes = document.querySelectorAll('[data-dues-mode]');
+function changeDuesMode(mode) {
+  state.duesMode = mode;
+  duesModes.forEach((option) => option.setAttribute('aria-pressed', String(option.dataset.duesMode === mode)));
+  changeView('dues');
+  renderDues();
+}
+duesModes.forEach((button) => button.addEventListener('click', () => changeDuesMode(button.dataset.duesMode)));
 byId('history-search').addEventListener('input', renderHistoryBuyers);
 byId('change-history-buyer').addEventListener('click', () => {
   changeView('dues');
   const row = byId('dues-rows').querySelector('[data-action="history"][data-buyer="' + state.historyBuyer + '"]');
   (row || byId('dues-search')).focus();
-});
-byId('show-all-buyers').addEventListener('click', () => {
-  state.paymentBuyer = null;
-  renderTable('daily');
-  byId('daily-search').focus();
 });
 byId('history-day').addEventListener('change', () => showHistoryDay());
 byId('clear-history-day').addEventListener('click', () => {
@@ -745,10 +848,13 @@ try {
   state.today = day;
   state.day = day;
   state.duesDay = day;
+  state.debtDay = day;
   dateInput.value = day;
   dateInput.max = day;
-  record.elements.openingDay.defaultValue = day;
-  record.elements.openingDay.max = day;
+  duesDesktopDay.value = day;
+  duesDesktopDay.max = day;
+  debtDayInput.value = day;
+  debtDayInput.max = day;
   byId('history-day').max = day;
   byId('mode').hidden = !demo;
   byId('mode').textContent = document.documentElement.hasAttribute('data-browser-demo') ? 'ডেমো · এন্ট্রি এই ব্রাউজারে থাকে' : 'ডেমো ডেটাবেস';
