@@ -202,6 +202,7 @@ dialog::backdrop { background: #102a3d8a; }
 dialog label { margin-top: 12px; }
 .dialog-actions { display: flex; justify-content: end; gap: 8px; margin-top: 16px; }
 .dialog-actions button:not(.primary) { border: 1px solid var(--line); border-radius: 8px; background: white; padding: 7px 11px; color: var(--ink); }
+#delete-dialog .dialog-actions button { min-width: 72px; }
 @media (max-width: 1150px) {
   body { grid-template-columns: 195px minmax(0, 1fr); }
   .brand-mark { width: 30px; height: 30px; border-radius: 8px; }

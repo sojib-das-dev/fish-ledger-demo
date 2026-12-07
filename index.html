@@ -151,15 +151,14 @@
       <div class="dialog-actions"><button type="button" id="update-cancel">বন্ধ করুন</button><button class="primary" type="submit">সেভ করুন</button></div>
     </form>
   </dialog>
-  <dialog id="delete-dialog" aria-labelledby="delete-title">
-    <form id="delete-form">
-      <h2 id="delete-title"></h2>
-      <p id="delete-description" class="field-note"></p>
-      <label id="delete-label" for="delete-confirm"></label>
-      <input id="delete-confirm" name="confirmation" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-      <p id="delete-status" class="form-status error" role="alert" hidden></p>
-      <div class="dialog-actions"><button type="button" id="delete-cancel">বন্ধ করুন</button><button class="primary danger-fill" id="delete-submit" type="submit" disabled>মুছুন</button></div>
-    </form>
+  <dialog id="delete-dialog" aria-labelledby="delete-title" aria-describedby="delete-description">
+    <h2 id="delete-title"></h2>
+    <p id="delete-description" class="field-note"></p>
+    <p id="delete-status" class="form-status error" role="alert" hidden></p>
+    <div class="dialog-actions">
+      <button type="button" id="delete-cancel" autofocus>No</button>
+      <button type="button" class="primary danger-fill" id="delete-submit">Yes</button>
+    </div>
   </dialog>
   <div id="success-toast" class="toast" role="status" hidden>
     <span class="toast-icon" data-icon="check" aria-hidden="true"></span>

@@ -25,7 +25,9 @@ const options = byId('buyer-options');
 const dateInput = byId('day');
 const status = byId('entry-status');
 const updateForm = byId('update-form');
-const deleteForm = byId('delete-form');
+const deleteDialog = byId('delete-dialog');
+const deleteNo = byId('delete-cancel');
+const deleteYes = byId('delete-submit');
 const numbers = new Intl.NumberFormat('bn-BD', { maximumFractionDigits: 3 });
 const dates = new Intl.DateTimeFormat('bn-BD', { dateStyle: 'long', timeZone: 'UTC' });
 const money = (amount) => (amount < 0 ? '−' : '') + '৳' + numbers.format(Math.abs(amount) / 100);
@@ -454,17 +456,14 @@ function openUpdate(kind, item, buyer) {
 
 function openDelete(resource, id, buyer, item) {
   const wholeBuyer = resource === 'buyers';
-  const word = wholeBuyer ? 'CONFIRM' : 'confirm';
-  deleteTarget = { resource, id, word, shop: state.shop };
-  deleteForm.reset();
+  deleteTarget = { resource, id, shop: state.shop };
   byId('delete-title').textContent = wholeBuyer ? 'পাইকার মুছবেন?' : 'মাছের এন্ট্রি মুছবেন?';
   byId('delete-description').textContent = label(buyer) + (wholeBuyer
     ? '। এই পাইকারের বিক্রি, জমা ও শুরুর বকেয়াও মুছে যাবে।'
     : ' · ' + item.fish + ' · ' + money(item.amount));
-  byId('delete-label').textContent = 'নিশ্চিত করতে ' + word + ' লিখুন';
-  byId('delete-submit').disabled = true;
+  deleteNo.disabled = deleteYes.disabled = false;
   report(byId('delete-status'), '');
-  byId('delete-dialog').showModal();
+  deleteDialog.showModal();
 }
 
 document.addEventListener('click', (event) => {
@@ -624,21 +623,20 @@ byId('delete-buyer').addEventListener('click', () => {
   const buyer = state.data.buyers.find((item) => item.id === state.historyBuyer);
   if (buyer) openDelete('buyers', buyer.id, buyer);
 });
-byId('delete-cancel').addEventListener('click', () => byId('delete-dialog').close());
-deleteForm.elements.confirmation.addEventListener('input', () => {
-  byId('delete-submit').disabled = deleteForm.elements.confirmation.value !== deleteTarget.word;
+deleteNo.addEventListener('click', () => deleteDialog.close());
+deleteDialog.addEventListener('cancel', (event) => {
+  if (deleteYes.disabled) event.preventDefault();
 });
-deleteForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  const button = byId('delete-submit');
-  const confirmation = deleteForm.elements.confirmation.value;
-  const { resource, id, shop, word } = deleteTarget;
-  if (button.disabled || confirmation !== word) return;
-  button.disabled = true;
-  deleteForm.elements.confirmation.disabled = true;
+deleteYes.addEventListener('click', async () => {
+  if (!deleteDialog.open || deleteYes.disabled) return;
+  const target = deleteTarget;
+  const { resource, id, shop } = target;
+  const wholeBuyer = resource === 'buyers';
+  const confirmation = wholeBuyer ? 'CONFIRM' : 'confirm';
+  deleteNo.disabled = deleteYes.disabled = true;
+  report(byId('delete-status'), '');
   try {
     await api(shopPath(resource + '/' + id, shop), { confirmation }, 'DELETE');
-    const wholeBuyer = resource === 'buyers';
     if (wholeBuyer) {
       state.expanded.delete(id);
       if (state.buyer?.id === id) {
@@ -650,14 +648,13 @@ deleteForm.addEventListener('submit', async (event) => {
       state.historyBuyer = null;
       byId('history-day').value = '';
     }
-    byId('delete-dialog').close();
+    deleteDialog.close();
     if (await refresh()) await renderHistory(!wholeBuyer);
     showToast(wholeBuyer ? 'পাইকার ও তাঁর হিসাব মুছে দেওয়া হয়েছে।' : 'মাছের এন্ট্রি মুছে দেওয়া হয়েছে।');
   } catch (error) {
     report(byId('delete-status'), error.message, true);
   } finally {
-    deleteForm.elements.confirmation.disabled = false;
-    button.disabled = deleteForm.elements.confirmation.value !== word;
+    if (deleteTarget === target) deleteNo.disabled = deleteYes.disabled = false;
   }
 });
 
