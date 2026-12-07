@@ -3,6 +3,7 @@ import { today, requireValue, name, date, units, saleAmounts, mobileNumber } fro
 const storageKey = 'jonoseba-ledger-demo-v1';
 const kinds = ['opening', 'sale', 'payment'];
 const signedAmount = (item) => item.kind === 'payment' ? -item.amount : item.amount;
+const nextId = (items) => items.reduce((max, item) => Math.max(max, item.id), 0) + 1;
 
 function sampleLedger() {
   const day = today();
@@ -53,6 +54,8 @@ function dashboard(data, day) {
     buyers,
     opening: data.entries.filter((item) => item.kind === 'opening'),
     entries: data.entries.filter((item) => item.day === day && item.kind !== 'opening'),
+    fish: [...new Set(data.entries.filter((item) => item.kind === 'sale').map((item) => item.fish))],
+    latest: data.entries.findLast((item) => item.day <= day && item.kind !== 'opening') ?? null,
   };
 }
 
@@ -71,7 +74,7 @@ function addEntry(data, buyerId, input) {
     ? { fish: name(input.fish, 'মাছের নাম'), ...saleAmounts(input) }
     : { amount: units(input.amount, 2, 'টাকার পরিমাণ', kind === 'opening') };
   if (kind === 'opening' && opening) Object.assign(opening, { day, ...amounts });
-  else data.entries.push({ id: data.entries.length + 1, buyerId, day, kind, ...amounts });
+  else data.entries.push({ id: nextId(data.entries), buyerId, day, kind, ...amounts });
 }
 
 export function demoApi(path, input, method = 'POST', storage = globalThis.localStorage) {
@@ -92,7 +95,7 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
     const label = name(input.name, 'পাইকারের নাম');
     const market = name(input.market, 'বাজারের নাম');
     requireValue(!data.buyers.some((item) => item.name === label && item.market === market), 'এই নাম ও বাজারে একজন পাইকার আছে।');
-    const id = data.buyers.length + 1;
+    const id = nextId(data.buyers);
     const openingAmount = String(input.openingAmount ?? '').trim();
     if (openingAmount) addEntry(data, id, { day: input.openingDay, kind: 'opening', amount: openingAmount });
     data.buyers.push({ id, name: label, market, phone: null });
@@ -101,9 +104,20 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
     requireValue(buyer, 'পাইকার খুঁজে পাওয়া যায়নি।');
     buyer.phone = mobileNumber(input.phone);
   } else if (resource === 'entries' && method === 'PATCH') {
+    const kind = input.kind === 'payment' ? 'payment' : 'sale';
+    const item = data.entries.find((entry) => entry.id === Number(key) && entry.kind === kind);
+    requireValue(item, 'এন্ট্রিটি পাওয়া যায়নি।');
+    Object.assign(item, kind === 'sale' ? saleAmounts(input) : { amount: units(input.amount, 2, 'জমার পরিমাণ') });
+  } else if (resource === 'entries' && key && method === 'DELETE') {
+    requireValue(input.confirmation === 'confirm', 'মাছের এন্ট্রি মুছতে confirm লিখুন।');
     const sale = data.entries.find((item) => item.id === Number(key) && item.kind === 'sale');
     requireValue(sale, 'বিক্রির এন্ট্রিটি পাওয়া যায়নি।');
-    Object.assign(sale, saleAmounts(input));
+    data.entries = data.entries.filter((item) => item !== sale);
+  } else if (resource === 'buyers' && key && method === 'DELETE') {
+    requireValue(input.confirmation === 'CONFIRM', 'পাইকার মুছতে CONFIRM লিখুন।');
+    requireValue(buyer, 'পাইকার খুঁজে পাওয়া যায়নি।');
+    data.buyers = data.buyers.filter((item) => item !== buyer);
+    data.entries = data.entries.filter((item) => item.buyerId !== buyer.id);
   } else if (resource === 'entries' && !key && method === 'POST') {
     requireValue(buyer, 'একজন পাইকার বাছুন।');
     addEntry(data, buyer.id, input);
