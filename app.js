@@ -68,7 +68,7 @@ let toastTimer;
 
 async function api(path, body, method = 'POST') {
   if (document.documentElement.hasAttribute('data-browser-demo')) {
-    const { demoApi } = await import('./demo.js?v=ce2b9b9');
+    const { demoApi } = await import('./demo.js?v=7e03f87');
     return demoApi(path, body, method);
   }
   const result = await fetch('/api/' + path, body === undefined ? undefined : {
@@ -122,7 +122,7 @@ function renderDashboard() {
   const { buyers } = state.data;
   const sum = (value) => buyers.reduce((total, buyer) => total + value(buyer), 0);
   const receivable = sum((buyer) => Math.max(0, buyer.balance));
-  renderDailyChart(sum((buyer) => buyer.sales), sum((buyer) => buyer.payments), state.data.totalPayments);
+  renderDailyChart(sum((buyer) => buyer.sales), sum((buyer) => buyer.payments), receivable, state.data.totalPayments);
   const latest = buyers.find((buyer) => buyer.id === state.data.latest?.buyerId);
   byId('latest-entry').hidden = !latest;
   byId('latest-buyer').textContent = latest?.name ?? '';
@@ -139,9 +139,9 @@ function renderDashboard() {
   if (state.view === 'debts') renderDebts(receivable);
 }
 
-function renderDailyChart(sales, payments, totalPayments) {
-  const max = Math.max(1, sales, payments, totalPayments ?? 0);
-  for (const [key, amount] of [['sales', sales], ['payments', payments], ['all-payments', totalPayments]]) {
+function renderDailyChart(sales, payments, receivable, totalPayments) {
+  const max = Math.max(1, sales, payments, receivable, totalPayments ?? 0);
+  for (const [key, amount] of [['sales', sales], ['payments', payments], ['receivable', receivable], ['all-payments', totalPayments]]) {
     const formatted = amount === undefined ? '—' : money(amount);
     byId('total-' + key).textContent = formatted;
     const meter = byId('chart-' + key);
@@ -270,7 +270,7 @@ function changeDashboardDay(day) {
   return refresh();
 }
 
-function changeView(view) {
+function changeView(view, historyOpenDay) {
   state.duesPayment = null;
   state.view = view;
   const heads = {
@@ -291,11 +291,19 @@ function changeView(view) {
   for (const name of Object.keys(heads)) byId(name).hidden = name !== view;
   if (view === 'history') {
     renderHistoryBuyers();
-    renderHistory();
+    renderHistory(false, historyOpenDay);
   } else {
     const day = view === 'debts' ? state.debtDay : view === 'dues' && state.duesMode === 'all' ? state.duesDay : state.today;
     return changeDashboardDay(day);
   }
+}
+
+function openBuyerHistory(id, openDay) {
+  if (openDay || state.historyBuyer !== id) byId('history-day').value = '';
+  state.historyBuyer = id;
+  changeView('history', openDay);
+  const back = byId('change-history-buyer');
+  if (back.getClientRects().length) back.focus({ preventScroll: true });
 }
 
 function renderHistoryBuyers() {
@@ -331,9 +339,10 @@ function renderBuyerPhone(buyer) {
   else phone.removeAttribute('href');
 }
 
-async function renderHistory(keepOpen = false) {
+async function renderHistory(keepOpen = false, openDay) {
   const node = byId('history-detail');
   const openDays = new Set(keepOpen ? Array.from(node.querySelectorAll('.history-day[open]'), (detail) => detail.dataset.day) : []);
+  if (openDay) openDays.add(openDay);
   const id = state.historyBuyer;
   const request = ++historyRequest;
   const buyer = state.data.buyers.find((item) => item.id === id);
@@ -518,13 +527,7 @@ document.addEventListener('click', (event) => {
     else entry.elements.amount.focus();
   }
   const { action, buyer: id } = button.dataset;
-  if (action === 'history') {
-    if (state.historyBuyer !== Number(id)) byId('history-day').value = '';
-    state.historyBuyer = Number(id);
-    changeView('history');
-    const back = byId('change-history-buyer');
-    if (back.getClientRects().length) back.focus({ preventScroll: true });
-  }
+  if (action === 'history') openBuyerHistory(Number(id));
   if (action === 'payment') {
     const buyer = state.data.buyers.find((item) => item.id === Number(id));
     if (!buyer) return;
@@ -603,11 +606,7 @@ entry.addEventListener('submit', async (event) => {
       showToast('এন্ট্রি সেভ হয়েছে', label(buyer));
       await refresh();
       if (kind === 'payment' && duesPayment?.buyerId === buyer.id && state.duesPayment === duesPayment) {
-        await changeView('dues');
-        if (state.view === 'dues') {
-          const row = byId('dues-rows').querySelector('[data-action="payment"][data-buyer="' + buyer.id + '"]');
-          (row || byId('dues-search')).focus();
-        }
+        openBuyerHistory(buyer.id, day);
       }
     }
   } catch (error) {
@@ -709,7 +708,7 @@ byId('download-dues').addEventListener('click', async (event) => {
     const rows = buyers.filter((buyer) => hasOutstandingDues(buyer, todayOnly)).map((buyer) => ({
       name: label(buyer), balance: buyer.balance,
     }));
-    const { downloadDuesPdf } = await import('./dues-pdf.js?v=ce2b9b9');
+    const { downloadDuesPdf } = await import('./dues-pdf.js?v=7e03f87');
     await downloadDuesPdf(rows, { day, todayOnly });
   } catch (error) {
     report(byId('global-error'), error.message, true);

@@ -1,4 +1,4 @@
-import { today, requireValue, name, date, units, saleAmounts, mobileNumber, ledgerNote } from './ledger-values.js?v=ce2b9b9';
+import { today, requireValue, name, date, units, saleAmounts, mobileNumber, ledgerNote } from './ledger-values.js?v=7e03f87';
 
 const storageKey = 'jonoseba-ledger-demo-v1';
 const kinds = ['opening', 'sale', 'payment'];
