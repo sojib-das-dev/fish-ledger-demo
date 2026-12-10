@@ -1,3 +1,5 @@
+import { createOfflineLedger } from './offline.js';
+
 const icons = {
   fish: 'M6 12c2-4 5-6 8-6 4 0 7 3 8 6-1 3-4 6-8 6-3 0-6-2-8-6ZM6 12 2 8v8l4-4Zm11-1h.01',
   grid: 'M4 4h6v6H4zm10 0h6v6h-6zM4 14h6v6H4zm10 0h6v6h-6z',
@@ -8,6 +10,7 @@ const icons = {
   cash: 'M3 6h18v12H3zM3 10a4 4 0 0 0 4-4m10 0a4 4 0 0 0 4 4M3 14a4 4 0 0 1 4 4m10 0a4 4 0 0 1 4-4m-7-2a2 2 0 1 1-4 0 2 2 0 0 1 4 0Z',
   search: 'M16 16l4 4m-3-9a6 6 0 1 1-12 0 6 6 0 0 1 12 0Z',
   edit: 'M12 4H5a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h13a2 2 0 0 0 2-2v-7M10 14l1-4 7-7 3 3-7 7-4 1Z',
+  pencil: 'm14 5 5 5M4 20l1-5L17 3l4 4L9 19l-5 1Z',
   check: 'm5 12 4 4L19 6',
   chevron: 'm9 5 7 7-7 7',
   back: 'm12 5-7 7 7 7M5 12h14',
@@ -26,8 +29,6 @@ const entry = byId('entry-form');
 const record = byId('record-form');
 const buyerInput = byId('buyer-input');
 const options = byId('buyer-options');
-const dateInput = byId('day');
-const duesDesktopDay = byId('dues-desktop-day');
 const debtDayInput = byId('debt-day');
 const status = byId('entry-status');
 const updateForm = byId('update-form');
@@ -51,14 +52,16 @@ const matches = (buyer, term) => term.trim().normalize('NFC').toLowerCase().spli
   .every((word) => (buyer.name + ' ' + buyer.market).toLowerCase().includes(word));
 const emptyData = () => ({ buyers: [], opening: [], fish: [], latest: null, debts: [], totalPayments: 0 });
 const state = {
-  shop: 0, day: '', today: '', duesDay: '', debtDay: '', duesMode: 'today', kind: 'sale', view: 'daily',
-  data: emptyData(), buyer: null, historyBuyer: null, duesPayment: null,
-  historyDays: new Map(),
+  shop: 0, day: '', today: '', debtDay: '', duesMode: 'today', kind: 'sale', view: 'daily',
+  data: emptyData(), buyer: null, historyBuyer: null, permissions: null,
+  historyDays: new Map(), entryDays: new Map(),
 };
+const may = (...rules) => !state.permissions || rules.every((rule) => state.permissions.includes(rule));
 let suggestionList = [];
 let focusedOption = -1;
 let dashboardRequest = 0;
 let historyRequest = 0;
+let entryLedgerRequest = 0;
 let dialogType = '';
 let updateTarget;
 let deleteTarget;
@@ -66,17 +69,33 @@ let debtTarget;
 let entrySaving = false;
 let toastTimer;
 
-async function api(path, body, method = 'POST') {
-  if (document.documentElement.hasAttribute('data-browser-demo')) {
-    const { demoApi } = await import('./demo.js?v=7e03f87');
-    return demoApi(path, body, method);
+const browserDemo = document.documentElement.hasAttribute('data-browser-demo');
+const serverDemo = document.documentElement.hasAttribute('data-server-demo');
+const offline = createOfflineLedger(network, { browserDemo });
+
+async function network(path, body, method = 'POST') {
+  let result;
+  try {
+    result = await fetch('/api/' + path, {
+      signal: AbortSignal.timeout(7000),
+      ...(body === undefined ? {} : { method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+    });
+  } catch {
+    throw Object.assign(new Error('সার্ভারের সঙ্গে সংযোগ পাওয়া যাচ্ছে না।'), { connection: true });
   }
-  const result = await fetch('/api/' + path, body === undefined ? undefined : {
-    method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
   const data = await result.json();
-  if (!result.ok) throw new Error(data.error || 'অনুরোধটি সম্পন্ন হয়নি।');
+  if (!result.ok) {
+    if ((result.status === 401 || data.code === 'workspace_unavailable') && !path.startsWith('auth/')) location.reload();
+    throw Object.assign(new Error(data.error || 'অনুরোধটি সম্পন্ন হয়নি।'), { connection: result.status >= 500 });
+  }
   return data;
+}
+
+function api(path, body, method = 'POST') {
+  if (serverDemo) return network(path, body, method);
+  if (path === 'auth/session') return offline.session();
+  if (path === 'auth/logout') return offline.logout();
+  return offline.call(path, body, method);
 }
 
 const shopPath = (resource, shop = state.shop) => 'shops/' + shop + '/' + resource;
@@ -107,6 +126,11 @@ async function refresh() {
     const data = await api(shopPath('dashboard?day=' + encodeURIComponent(state.day)));
     if (request !== dashboardRequest) return false;
     state.data = data;
+    const selectedBuyer = data.buyers.find((buyer) => buyer.id === state.buyer?.id);
+    if (selectedBuyer) {
+      state.buyer = selectedBuyer;
+      buyerInput.value = label(selectedBuyer);
+    }
     renderDashboard();
     updateBuyerNote();
     report(byId('global-error'), '');
@@ -118,6 +142,12 @@ async function refresh() {
   }
 }
 
+async function refreshLedger() {
+  if (!await refresh()) return;
+  if (state.view === 'history') await renderHistory(true);
+  if (state.view === 'daily' && state.kind === 'payment' && state.buyer) await renderEntryLedger(true);
+}
+
 function renderDashboard() {
   const { buyers } = state.data;
   const sum = (value) => buyers.reduce((total, buyer) => total + value(buyer), 0);
@@ -127,6 +157,10 @@ function renderDashboard() {
   byId('latest-entry').hidden = !latest;
   byId('latest-buyer').textContent = latest?.name ?? '';
   byId('latest-market').textContent = latest ? ' - ' + latest.market : '';
+  if (state.day === state.today) {
+    const count = (state.data.entries ?? []).filter((item) => item.kind === 'sale').length;
+    byId('sale-count').textContent = 'আজকে মোট দাগ ' + numbers.format(count) + ' টি';
+  }
   const fish = ['ইলিশ', 'রুই', 'কাতলা', 'পাঙাশ', 'চিংড়ি', 'তেলাপিয়া'];
   for (const [id, values] of [
     ['market-names', buyers.map((buyer) => buyer.market)],
@@ -161,7 +195,7 @@ function renderDailyChart(sales, payments, receivable, totalPayments) {
 function renderDebts(receivable) {
   if (!state.debtDay) return;
   const debts = state.data.debts ?? [];
-  const total = debts.reduce((sum, item) => sum + item.amount, 0);
+  const total = debts.reduce((sum, item) => sum + item.amount - (item.paid ?? 0), 0);
   const difference = receivable - total;
   const today = state.debtDay === state.today;
   byId('debts-title').textContent = today ? 'আজকের দেনা' : 'নির্বাচিত দিনের দেনা';
@@ -177,11 +211,18 @@ function renderDebts(receivable) {
     const creditor = escape(item.name);
     const noteButton = item.note?.trim() ? '<button type="button" class="action-button debt-note-button" aria-label="' +
       creditor + ', দেনার নোট দেখুন">' + icon('eye') + '</button>' : '';
-    return '<li class="debt-row" data-debt-id="' + item.id + '">' +
-      '<button type="button" class="debt-edit" aria-label="' + creditor + ', ' + money(item.amount) + ', দেনা সংশোধন"><span>' +
-      creditor + '</span><strong>' + money(item.amount) + '</strong>' + icon('edit') + '</button>' + noteButton +
-      '<button type="button" class="action-button danger-outline debt-remove" aria-label="' + creditor + ', দেনা মুছুন">' +
-      icon('trash') + '</button></li>';
+    const paid = item.paid ?? 0;
+    const outstanding = item.amount - paid;
+    const values = '<span>' + creditor + (paid ? '<small class="debt-paid">পরিশোধ ' + money(paid) + '</small>' : '') + '</span>' +
+      '<strong>' + money(outstanding) + '</strong>';
+    const editable = may('debts', 'corrections');
+    const details = editable ? '<button type="button" class="debt-edit" aria-label="' + creditor + ', ' + money(item.amount) + ', দেনা সংশোধন">' +
+      values + icon('pencil') + '</button>' : '<div class="debt-edit">' + values + '</div>';
+    const remove = editable ? '<button type="button" class="action-button danger-outline debt-remove" aria-label="' + creditor + ', দেনা মুছুন">' +
+      icon('trash') + '</button>' : '';
+    const pay = today && outstanding > 0 && may('debts') ? '<button type="button" class="action-button debt-pay" aria-label="' + creditor + ', দেনা পরিশোধ" title="দেনা পরিশোধ">' +
+      icon('cash') + '<span>পরিশোধ</span></button>' : '';
+    return '<li class="debt-row" data-debt-id="' + item.id + '">' + details + noteButton + pay + remove + '</li>';
   }).join('') || '<li class="empty">এই তারিখে কোনো দেনা যোগ করা হয়নি।</li>';
 }
 
@@ -206,28 +247,35 @@ function historyDetail(item) {
   const title = sale ? item.fish || 'মাছ বিক্রি' : item.kind === 'payment' ? 'টাকা জমা' : 'শুরুর বকেয়া';
   const amount = sale ? ' - ' + numbers.format(item.rate / 100) + ' × ' + quantity(item.grams) +
     '<span class="transaction-unit"> কেজি</span> = ' : ' ';
-  const actions = item.kind === 'opening' ? '' : '<span class="transaction-actions"><button type="button" class="edit-chip" data-action="edit-entry" data-entry="' +
-    item.id + '" aria-label="' + escape(title + ' সংশোধন') + '">সংশোধন</button>' +
+  const editLabel = escape(title + ' সংশোধন');
+  const deleteLabel = escape(title + ' মুছুন');
+  const actions = item.kind === 'opening' || !may('corrections', sale ? 'sales' : 'payments') ? '' : '<span class="transaction-actions"><button type="button" class="edit-chip" data-action="edit-entry" data-entry="' +
+    item.id + '" title="' + editLabel + '" aria-label="' + editLabel + '">' + icon('pencil') + '</button>' +
     '<button type="button" class="edit-chip danger-outline" data-action="delete-entry" data-entry="' +
-    item.id + '" aria-label="' + escape(title + ' মুছুন') + '">মুছুন</button></span>';
+    item.id + '" title="' + deleteLabel + '" aria-label="' + deleteLabel + '">' + icon('trash') + '</button></span>';
   const note = item.kind === 'opening' && item.note ? '<span class="opening-note">' + escape(item.note) + '</span>' : '';
+  const receipt = item.receiverName ? '<span class="opening-note">গ্রহণ করেছেন ' + escape(item.receiverName) +
+    (item.receivedAt ? ' · রেকর্ড হয়েছে ' + escape(new Date(item.receivedAt).toLocaleString('bn-BD', { timeZone: 'Asia/Dhaka' })) : '') + '</span>' : '';
   return '<div class="transaction-row">' + actions + '<span class="transaction-detail"><strong>' + escape(title) + '</strong>' + amount +
     '<strong class="' + (item.kind === 'payment' ? 'paid' : '') + '">' + money(item.amount) +
-    '</strong>' + note + '</span></div>';
+    '</strong>' + note + receipt + '</span></div>';
 }
 
-function closingBalance(balance) {
-  return '<div class="closing-balance"><span>দিনের শেষে ' + (balance < 0 ? 'অগ্রিম' : 'বাকি') +
-    '</span>' + badge(balance) + '</div>';
+function closingBalance(balance, inline) {
+  const payment = '<button type="button" class="action-button payment-button" data-action="history-payment">' + icon('cash') + 'জমা নিন</button>';
+  const title = inline ? (balance < 0 ? 'মোট অগ্রিম' : 'মোট বকেয়া') : 'দিনের শেষে ' + (balance < 0 ? 'অগ্রিম' : 'বাকি');
+  const value = '<strong>' + title + '</strong>' + badge(balance);
+  return may('payments') ? '<div class="closing-balance">' + payment + '<div class="closing-balance-value">' + value + '</div></div>'
+    : '<div class="closing-balance">' + value + '</div>';
 }
 
-function historyTotals({ sales, previous, payments, items }) {
+function historyTotals({ sales, previous, payments, items }, inline) {
   const previousAmount = (previous > 0 ? '+' : '') + money(previous);
   const paymentRows = items.filter((item) => item.kind === 'payment').map(historyDetail).join('');
   return '<div class="history-totals">' +
     '<div class="history-subtotal"><span>আজকের মোট</span><strong>' + money(sales) + '</strong></div>' +
     '<div class="history-subtotal"><span>' + (previous < 0 ? 'সাবেক অগ্রিম' : 'সাবেক') + '</span><strong>' + previousAmount + '</strong></div>' +
-    paymentRows + closingBalance(previous + sales - payments) + '</div>';
+    paymentRows + closingBalance(previous + sales - payments, inline) + '</div>';
 }
 
 function badge(balance) {
@@ -235,9 +283,6 @@ function badge(balance) {
   if (balance < 0) return '<strong class="paid">' + money(-balance) + ' অগ্রিম</strong>';
   return '<span class="badge owed">' + money(balance) + '</span>';
 }
-
-const paymentButton = (buyer) => '<button type="button" class="action-button payment-button" data-action="payment" data-buyer="' +
-  buyer.id + '">' + icon('cash') + 'জমা নিন</button>';
 
 const hasOutstandingDues = (buyer, todayOnly) => buyer.balance > 0 && (!todayOnly || buyer.activity);
 
@@ -254,24 +299,24 @@ function renderDues() {
   byId('dues-rows').innerHTML = rows.map((buyer) =>
     '<li class="due-row"><button type="button" class="buyer-button" data-action="history" data-buyer="' +
     buyer.id + '" title="' + escape(label(buyer)) + '">' + buyerLabel(buyer) + '</button><span class="due-value">' +
-    badge(buyer.balance) + '</span>' + paymentButton(buyer) + '</li>'
+    badge(buyer.balance) + '</span></li>'
   ).join('') || '<li class="empty">' + (dues.length ? 'মিলে যায় এমন পাইকার পাওয়া যায়নি।' :
     todayOnly ? 'আজকের লেনদেনে বাকি আছে এমন পাইকার নেই।' : 'এখনো কোনো পাইকার যোগ করা হয়নি।') + '</li>';
 }
 
-function changeDashboardDay(day) {
-  if (state.day === day) {
+function changeDashboardDay(day, reload = false) {
+  if (state.day !== day) {
+    state.day = day;
+    state.data = emptyData();
+    renderDashboard();
+  } else if (!reload) {
     if (state.view === 'debts') renderDashboard();
     return;
   }
-  state.day = day;
-  state.data = emptyData();
-  renderDashboard();
-  return refresh();
+  return refreshLedger();
 }
 
-function changeView(view, historyOpenDay) {
-  state.duesPayment = null;
+function changeView(view) {
   state.view = view;
   const heads = {
     daily: ['দিনের হিসাব', 'মাছ বিক্রি, জমা ও পাওনা এক জায়গায়'],
@@ -281,8 +326,7 @@ function changeView(view, historyOpenDay) {
   };
   byId('page-title').textContent = heads[view][0];
   byId('page-subtitle').textContent = heads[view][1];
-  dateInput.closest('label').hidden = view !== 'dues' || state.duesMode !== 'all';
-  duesDesktopDay.value = state.duesMode === 'all' ? state.duesDay : state.today;
+  byId('ledger-page-head').hidden = view === 'dues';
   const navView = view === 'history' ? 'dues' : view;
   document.querySelectorAll('[data-view]').forEach((button) => {
     if (button.dataset.view === navView) button.setAttribute('aria-current', 'page');
@@ -291,17 +335,16 @@ function changeView(view, historyOpenDay) {
   for (const name of Object.keys(heads)) byId(name).hidden = name !== view;
   if (view === 'history') {
     renderHistoryBuyers();
-    renderHistory(false, historyOpenDay);
-  } else {
-    const day = view === 'debts' ? state.debtDay : view === 'dues' && state.duesMode === 'all' ? state.duesDay : state.today;
-    return changeDashboardDay(day);
+    return renderHistory();
   }
+  if (view === 'debts') return changeDashboardDay(state.debtDay);
+  return changeDashboardDay(state.today, true);
 }
 
-function openBuyerHistory(id, openDay) {
-  if (openDay || state.historyBuyer !== id) byId('history-day').value = '';
+function openBuyerHistory(id) {
+  if (state.historyBuyer !== id) byId('history-day').value = '';
   state.historyBuyer = id;
-  changeView('history', openDay);
+  changeView('history');
   const back = byId('change-history-buyer');
   if (back.getClientRects().length) back.focus({ preventScroll: true });
 }
@@ -315,16 +358,18 @@ function renderHistoryBuyers() {
 
 function showHistoryDay(openDays = new Set()) {
   const selected = byId('history-day').value;
-  const days = selected
-    ? [...state.historyDays.keys()].filter((day) => day === selected)
-    : [...state.historyDays.keys()].slice(-4);
   byId('clear-history-day').hidden = !selected;
-  byId('history-detail').innerHTML = days.map((day) => {
-    const group = state.historyDays.get(day);
+  byId('history-detail').innerHTML = historyMarkup(state.historyDays, selected, openDays);
+}
+
+function historyMarkup(groups, selected, openDays, inline = false) {
+  const days = selected ? [...groups.keys()].filter((day) => day === selected) : [...groups.keys()].slice(inline ? -2 : -4);
+  return days.map((day) => {
+    const group = groups.get(day);
     const entryRows = group.items.filter((item) => item.kind !== 'payment').map(historyDetail).join('');
     return '<details class="history-day" data-day="' + day + '"' + (selected || openDays.has(day) ? ' open' : '') +
       '><summary>' + icon('chevron') + '<time datetime="' + day + '">' + formatDate(day) + '</time></summary>' +
-      '<div class="history-lines">' + entryRows + historyTotals(group) + '</div></details>';
+      '<div class="history-lines">' + entryRows + historyTotals(group, inline) + '</div></details>';
   }).join('') || '<p class="empty">' + (selected ? 'এই তারিখে এই পাইকারের কোনো লেনদেন নেই।' :
     'এই পাইকারের কোনো লেনদেন নেই।') + '</p>';
 }
@@ -339,10 +384,24 @@ function renderBuyerPhone(buyer) {
   else phone.removeAttribute('href');
 }
 
-async function renderHistory(keepOpen = false, openDay) {
+function groupHistory(items) {
+  const groups = new Map();
+  let balance = 0;
+  for (const item of items) {
+    if (!groups.has(item.day)) groups.set(item.day, { previous: balance, sales: 0, payments: 0, items: [] });
+    const group = groups.get(item.day);
+    group.items.push(item);
+    balance += item.kind === 'payment' ? -item.amount : item.amount;
+    if (item.kind === 'opening') group.previous += item.amount;
+    if (item.kind === 'payment') group.payments += item.amount;
+    if (item.kind === 'sale') group.sales += item.amount;
+  }
+  return groups;
+}
+
+async function renderHistory(keepOpen = false) {
   const node = byId('history-detail');
   const openDays = new Set(keepOpen ? Array.from(node.querySelectorAll('.history-day[open]'), (detail) => detail.dataset.day) : []);
-  if (openDay) openDays.add(openDay);
   const id = state.historyBuyer;
   const request = ++historyRequest;
   const buyer = state.data.buyers.find((item) => item.id === id);
@@ -358,18 +417,7 @@ async function renderHistory(keepOpen = false, openDay) {
   try {
     const items = await api(shopPath('history/' + id));
     if (request !== historyRequest) return;
-    let balance = 0;
-    for (const item of items) {
-      if (!state.historyDays.has(item.day)) {
-        state.historyDays.set(item.day, { previous: balance, sales: 0, payments: 0, items: [] });
-      }
-      const group = state.historyDays.get(item.day);
-      group.items.push(item);
-      balance += item.kind === 'payment' ? -item.amount : item.amount;
-      if (item.kind === 'opening') group.previous += item.amount;
-      if (item.kind === 'payment') group.payments += item.amount;
-      if (item.kind === 'sale') group.sales += item.amount;
-    }
+    state.historyDays = groupHistory(items);
     showHistoryDay(openDays);
   } catch (error) {
     if (request === historyRequest) node.textContent = error.message;
@@ -396,41 +444,64 @@ function showSuggestions() {
 
 function updateBuyerNote() {
   const note = byId('buyer-note');
-  const history = byId('entry-buyer-history');
-  history.hidden = !state.buyer || state.kind !== 'payment';
-  if (state.buyer) history.dataset.buyer = state.buyer.id;
-  note.hidden = !state.buyer;
-  if (!state.buyer) return;
+  note.hidden = !state.buyer || state.kind !== 'sale';
+  if (note.hidden) return;
   const buyer = state.data.buyers.find((item) => item.id === state.buyer.id);
-  note.textContent = state.kind === 'payment' && buyer
-    ? (buyer.balance < 0 ? 'বর্তমান অগ্রিম ' : 'বর্তমান বাকি ') + money(Math.abs(buyer.balance))
-    : 'সাবেক বাকি ' + money(buyer?.previous ?? 0);
+  note.textContent = 'সাবেক বাকি ' + money(buyer?.previous ?? 0);
+}
+
+async function renderEntryLedger(keepOpen = false) {
+  const request = ++entryLedgerRequest;
+  const buyer = state.kind === 'payment' ? state.buyer : null;
+  byId('daily-chart').hidden = Boolean(buyer);
+  byId('entry-ledger').hidden = !buyer;
+  const node = byId('entry-ledger-details');
+  const openDays = keepOpen ? new Set(Array.from(node.querySelectorAll('.history-day[open]'), (detail) => detail.dataset.day)) : new Set([state.today]);
+  state.entryDays = new Map();
+  node.textContent = '';
+  if (!buyer) return;
+  byId('entry-ledger-title').textContent = label(buyer);
+  node.textContent = 'হিসাব লোড হচ্ছে…';
+  try {
+    const items = await api(shopPath('history/' + buyer.id));
+    if (request !== entryLedgerRequest) return;
+    const groups = groupHistory(items);
+    if (!groups.has(state.today)) {
+      const latest = groups.get(items.at(-1)?.day);
+      groups.set(state.today, { previous: latest ? latest.previous + latest.sales - latest.payments : 0, sales: 0, payments: 0, items: [] });
+    }
+    state.entryDays = groups;
+    node.innerHTML = historyMarkup(groups, '', openDays, true);
+  } catch (error) {
+    if (request === entryLedgerRequest) node.textContent = error.message;
+  }
 }
 
 function syncEntryFields() {
-  const disabled = !state.buyer || entrySaving;
-  for (const field of ['fish', 'rate', 'weight', 'amount']) entry.elements[field].disabled = disabled;
+  const disabled = !state.buyer || entrySaving || state.kind !== 'sale';
+  for (const field of ['fish', 'rate', 'weight']) entry.elements[field].disabled = disabled;
   byId('save-entry').disabled = disabled;
+  byId('clear-entry').disabled = entrySaving;
 }
 
 function pickBuyer(buyer) {
-  if (state.kind === 'payment' && state.buyer?.id !== buyer?.id) entry.elements.amount.value = '';
-  if (buyer && state.duesPayment?.buyerId !== buyer.id) state.duesPayment = null;
   state.buyer = buyer ?? null;
   buyerInput.value = buyer ? label(buyer) : '';
   closeSuggestions();
   updateBuyerNote();
+  renderEntryLedger();
   syncEntryFields();
 }
 
 function changeKind(kind) {
   state.kind = kind;
-  if (kind !== 'payment') state.duesPayment = null;
   document.querySelectorAll('[data-kind]').forEach((button) => button.setAttribute('aria-pressed', String(button.dataset.kind === kind)));
   byId('sale-fields').hidden = kind !== 'sale';
-  byId('amount-fields').hidden = kind === 'sale';
+  byId('save-entry').hidden = kind !== 'sale';
   byId('add-buyer').hidden = kind === 'payment';
   updateBuyerNote();
+  renderEntryLedger();
+  syncEntryFields();
   report(status, '');
 }
 
@@ -478,25 +549,37 @@ function openDialog(type) {
   byId('record-dialog').showModal();
 }
 
-function openUpdate(kind, item, buyer) {
+function openUpdate(kind, item, buyer, day) {
   const sale = kind === 'sale';
   const payment = kind === 'payment';
-  updateTarget = { kind, id: item?.id ?? buyer.id, shop: state.shop };
+  const debtPayment = kind === 'debt-payment';
+  const identity = kind === 'buyer';
+  updateTarget = { kind, id: item?.id ?? buyer.id, shop: state.shop, day };
   updateForm.reset();
-  byId('update-title').textContent = sale ? 'মাছ বিক্রি সংশোধন' : payment ? 'টাকা জমা সংশোধন' : 'মোবাইল নম্বর যোগ করুন';
-  byId('update-description').textContent = label(buyer) + (item ? ' · ' + (item.fish ? item.fish + ' · ' : '') + formatDate(item.day) : '');
+  const titles = { sale: 'মাছ বিক্রি সংশোধন', payment: day ? 'টাকা জমা নিন' : 'টাকা জমা সংশোধন',
+    phone: 'মোবাইল নম্বর যোগ করুন', buyer: 'নাম ও ঠিকানা সংশোধন', 'debt-payment': 'দেনা পরিশোধ করুন' };
+  byId('update-title').textContent = titles[kind];
+  const transactionDay = day ?? item?.day;
+  byId('update-description').textContent = debtPayment ? item.name + ' · বাকি ' + money(item.amount - (item.paid ?? 0))
+    : label(buyer) + (transactionDay ? ' · ' + (item?.fish ? item.fish + ' · ' : '') + formatDate(transactionDay) : '');
   byId('update-sale-fields').hidden = !sale;
   byId('update-phone-field').hidden = kind !== 'phone';
-  byId('update-payment-field').hidden = !payment;
+  byId('update-payment-field').hidden = !payment && !debtPayment;
+  byId('update-amount-label').textContent = debtPayment ? 'পরিশোধের পরিমাণ (৳)' : 'জমার পরিমাণ (৳)';
+  byId('update-buyer-fields').hidden = !identity;
   report(byId('update-status'), '');
   if (sale) {
     updateForm.elements.rate.value = item.rate / 100;
     updateForm.elements.weight.value = item.grams / 1000;
     previewTotal(updateForm, 'update-preview');
   }
-  if (payment) updateForm.elements.amount.value = item.amount / 100;
+  if (payment && item) updateForm.elements.amount.value = item.amount / 100;
+  if (identity) {
+    updateForm.elements.name.value = buyer.name;
+    updateForm.elements.market.value = buyer.market;
+  }
   byId('update-dialog').showModal();
-  updateForm.elements[sale ? 'rate' : payment ? 'amount' : 'phone'].focus();
+  updateForm.elements[sale ? 'rate' : payment || debtPayment ? 'amount' : identity ? 'name' : 'phone'].focus();
 }
 
 function openDelete(resource, id, buyer, item) {
@@ -507,7 +590,7 @@ function openDelete(resource, id, buyer, item) {
   deleteTarget = { resource, id, kind, shop: state.shop };
   byId('delete-title').textContent = debt ? 'দেনার এন্ট্রি মুছবেন?' :
     wholeBuyer ? 'পাইকার মুছবেন?' : payment ? 'টাকা জমার এন্ট্রি মুছবেন?' : 'মাছের এন্ট্রি মুছবেন?';
-  byId('delete-description').textContent = debt ? item.name + ' · ' + money(item.amount) : label(buyer) + (wholeBuyer
+  byId('delete-description').textContent = debt ? item.name + ' · ' + money(item.amount) + (item.paid ? ' · পরিশোধের এন্ট্রিও মুছে যাবে।' : '') : label(buyer) + (wholeBuyer
     ? '। এই পাইকারের বিক্রি, জমা ও শুরুর বকেয়াও মুছে যাবে।'
     : ' · ' + (payment ? 'টাকা জমা' : item.fish || 'মাছ বিক্রি') + ' · ' + money(item.amount));
   deleteNo.disabled = deleteYes.disabled = false;
@@ -524,27 +607,20 @@ document.addEventListener('click', (event) => {
   if (button.dataset.pick !== undefined) {
     pickBuyer(suggestionList[Number(button.dataset.pick)]);
     if (state.kind === 'sale') entry.elements.fish.focus();
-    else entry.elements.amount.focus();
+    else buyerInput.focus();
   }
   const { action, buyer: id } = button.dataset;
   if (action === 'history') openBuyerHistory(Number(id));
-  if (action === 'payment') {
-    const buyer = state.data.buyers.find((item) => item.id === Number(id));
-    if (!buyer) return;
-    const fromDues = state.view === 'dues';
-    if (state.kind !== 'payment' || state.buyer?.id !== buyer.id) entry.elements.amount.value = '';
-    changeView('daily');
-    changeKind('payment');
-    pickBuyer(buyer);
-    if (fromDues) state.duesPayment = { buyerId: buyer.id };
-    entry.elements.amount.focus();
-  }
-  if (action === 'edit-entry' || action === 'delete-entry') {
+  if (['history-payment', 'edit-entry', 'delete-entry'].includes(action)) {
+    const inline = Boolean(button.closest('#entry-ledger'));
     const day = button.closest('.history-day')?.dataset.day;
-    const items = state.historyDays.get(day)?.items;
+    const buyerId = inline ? state.buyer?.id : state.historyBuyer;
+    const items = (inline ? state.entryDays : state.historyDays).get(day)?.items;
     const item = items?.find((candidate) => candidate.id === Number(button.dataset.entry) && candidate.kind !== 'opening');
-    const buyer = state.data.buyers.find((candidate) => candidate.id === state.historyBuyer);
-    if (item && buyer) {
+    const buyer = state.data.buyers.find((candidate) => candidate.id === buyerId);
+    if (!day || !buyer) return;
+    if (action === 'history-payment') openUpdate('payment', null, buyer, day);
+    else if (item) {
       if (action === 'delete-entry') openDelete('entries', item.id, buyer, item);
       else openUpdate(item.kind, { ...item, day }, buyer);
     }
@@ -556,9 +632,9 @@ buyerInput.addEventListener('focus', showSuggestions);
 buyerInput.addEventListener('click', () => { if (options.hidden) showSuggestions(); });
 buyerInput.addEventListener('blur', closeSuggestions);
 buyerInput.addEventListener('input', () => {
-  if (state.kind === 'payment' && state.buyer) entry.elements.amount.value = '';
   state.buyer = null;
   updateBuyerNote();
+  renderEntryLedger();
   syncEntryFields();
   showSuggestions();
 });
@@ -583,8 +659,19 @@ buyerInput.addEventListener('keydown', (event) => {
 });
 
 entry.addEventListener('input', () => previewTotal());
+function clearEntry() {
+  entry.reset();
+  pickBuyer(null);
+  previewTotal();
+  report(status, '');
+}
+byId('clear-entry').addEventListener('click', () => {
+  clearEntry();
+  buyerInput.focus();
+});
 entry.addEventListener('submit', async (event) => {
   event.preventDefault();
+  if (state.kind !== 'sale') return;
   if (!state.buyer) {
     buyerInput.focus();
     return report(status, 'সাজেশন থেকে একজন পাইকার বাছুন।', true);
@@ -594,20 +681,13 @@ entry.addEventListener('submit', async (event) => {
   entrySaving = true;
   syncEntryFields();
   report(status, '');
-  const { shop, day, kind, buyer, duesPayment } = state;
+  const { shop, day, kind, buyer } = state;
   try {
     await api(shopPath('entries', shop), { ...fields, buyerId: buyer.id, day, kind });
-    if (state.shop === shop && state.day === day) {
-      if (state.kind === kind && state.buyer?.id === buyer.id) {
-        entry.reset();
-        pickBuyer(null);
-        previewTotal();
-      }
+    if (state.shop === shop) {
+      if (state.kind === kind && state.buyer?.id === buyer.id) clearEntry();
       showToast('এন্ট্রি সেভ হয়েছে', label(buyer));
-      await refresh();
-      if (kind === 'payment' && duesPayment?.buyerId === buyer.id && state.duesPayment === duesPayment) {
-        openBuyerHistory(buyer.id, day);
-      }
+      await refreshLedger();
     }
   } catch (error) {
     if (state.shop === shop && state.day === day) report(status, error.message, true);
@@ -625,32 +705,45 @@ byId('add-phone').addEventListener('click', () => {
   const buyer = state.data.buyers.find((item) => item.id === state.historyBuyer);
   if (buyer && !buyer.phone) openUpdate('phone', null, buyer);
 });
-byId('update-cancel').addEventListener('click', () => byId('update-dialog').close());
+byId('edit-buyer').addEventListener('click', () => {
+  const buyer = state.data.buyers.find((item) => item.id === state.historyBuyer);
+  if (buyer) openUpdate('buyer', null, buyer);
+});
+const updateDialog = byId('update-dialog');
+const updateCancel = byId('update-cancel');
+const updateSave = updateForm.querySelector('[type="submit"]');
+updateCancel.addEventListener('click', () => updateDialog.close());
+updateDialog.addEventListener('cancel', (event) => {
+  if (updateSave.disabled) event.preventDefault();
+});
 updateForm.addEventListener('input', () => previewTotal(updateForm, 'update-preview'));
 updateForm.addEventListener('submit', async (event) => {
   event.preventDefault();
-  const button = updateForm.querySelector('[type="submit"]');
-  if (button.disabled) return;
-  const { kind, id, shop } = updateTarget;
-  const resource = kind === 'phone' ? 'buyers' : 'entries';
+  if (updateSave.disabled) return;
+  const { kind, id, shop, day } = updateTarget;
+  const debtPayment = kind === 'debt-payment';
+  const resource = ['phone', 'buyer'].includes(kind) ? 'buyers' : 'entries';
   const fields = { ...Object.fromEntries(new FormData(updateForm)), kind };
-  button.disabled = true;
+  updateSave.disabled = updateCancel.disabled = true;
   report(byId('update-status'), '');
   try {
-    await api(shopPath(resource + '/' + id, shop), fields, 'PATCH');
-    byId('update-dialog').close();
-    if (state.shop === shop && await refresh() && state.view === 'history') {
-      if (kind !== 'phone') await renderHistory(true);
-      else {
-        renderBuyerPhone(state.data.buyers.find((item) => item.id === state.historyBuyer));
-        byId('history-phone').focus();
+    if (debtPayment) await api(shopPath('debts/' + id, shop), { amount: fields.amount });
+    else if (day) await api(shopPath('entries', shop), { kind, amount: fields.amount, buyerId: id, day });
+    else await api(shopPath(resource + '/' + id, shop), fields, 'PATCH');
+    updateDialog.close();
+    if (state.shop === shop) {
+      await refreshLedger();
+      if (kind === 'phone' && state.view === 'history' && state.historyBuyer === id) byId('history-phone').focus();
+      if (day && (state.view === 'history' ? state.historyBuyer : state.buyer?.id) === id) {
+        const ledger = state.view === 'history' ? byId('history-detail') : byId('entry-ledger-details');
+        ledger.querySelector('[data-day="' + day + '"] [data-action="history-payment"]')?.focus();
       }
     }
-    showToast('পরিবর্তন সেভ হয়েছে।');
+    showToast(debtPayment ? 'দেনা পরিশোধ সেভ হয়েছে।' : day ? 'টাকা জমা সেভ হয়েছে।' : 'পরিবর্তন সেভ হয়েছে।');
   } catch (error) {
     report(byId('update-status'), error.message, true);
   } finally {
-    button.disabled = false;
+    updateSave.disabled = updateCancel.disabled = false;
   }
 });
 byId('delete-buyer').addEventListener('click', () => {
@@ -682,12 +775,10 @@ deleteYes.addEventListener('click', async () => {
       byId('history-day').value = '';
     }
     deleteDialog.close();
-    const refreshed = await refresh();
-    if (debt) {
+    await refreshLedger();
+    if (debt && state.view === 'debts') {
       const nextButton = byId('debt-rows').querySelector('.debt-edit');
       (nextButton || debtDayInput).focus();
-    } else if (refreshed) {
-      await renderHistory(!wholeBuyer);
     }
     showToast(debt ? 'দেনার এন্ট্রি মুছে দেওয়া হয়েছে।' : wholeBuyer ? 'পাইকার ও তাঁর হিসাব মুছে দেওয়া হয়েছে।' :
       kind === 'payment' ? 'টাকা জমার এন্ট্রি মুছে দেওয়া হয়েছে।' : 'মাছের এন্ট্রি মুছে দেওয়া হয়েছে।');
@@ -701,15 +792,15 @@ deleteYes.addEventListener('click', async () => {
 byId('download-dues').addEventListener('click', async (event) => {
   const button = event.currentTarget;
   const todayOnly = state.duesMode === 'today';
-  const day = todayOnly ? state.today : state.duesDay;
+  const day = state.today;
   button.disabled = true;
   try {
     const { buyers } = await api(shopPath('dashboard?day=' + encodeURIComponent(day)));
     const rows = buyers.filter((buyer) => hasOutstandingDues(buyer, todayOnly)).map((buyer) => ({
       name: label(buyer), balance: buyer.balance,
     }));
-    const { downloadDuesPdf } = await import('./dues-pdf.js?v=7e03f87');
-    await downloadDuesPdf(rows, { day, todayOnly });
+    const { downloadDuesPdf } = await import('./dues-pdf.js');
+    await downloadDuesPdf(rows, { day, todayOnly, business: byId('business-name').textContent });
   } catch (error) {
     report(byId('global-error'), error.message, true);
   } finally {
@@ -726,10 +817,13 @@ record.addEventListener('submit', async (event) => {
   try {
     if (dialogType === 'buyer') {
       const result = await api(shopPath('buyers'), input);
-      if (await refresh()) pickBuyer(state.data.buyers.find((buyer) => buyer.id === result.id));
+      if (await refresh()) {
+        const id = await offline.buyerId(result.id);
+        pickBuyer(state.data.buyers.find((buyer) => buyer.id === id || buyer.id === result.id));
+      }
     } else {
       await api(shopPath('entries'), { buyerId: state.historyBuyer, amount: input.openingAmount, note: input.openingNote, kind: 'opening' });
-      if (await refresh()) await renderHistory();
+      await refreshLedger();
     }
     byId('record-dialog').close();
   } catch (error) {
@@ -768,6 +862,8 @@ byId('debt-rows').addEventListener('click', (event) => {
     byId('debt-note-dialog').showModal();
   } else if (button.classList.contains('debt-remove')) {
     openDelete('debts', item.id, null, item);
+  } else if (button.classList.contains('debt-pay')) {
+    openUpdate('debt-payment', item);
   } else {
     openDebt(item);
   }
@@ -802,22 +898,6 @@ debtForm.addEventListener('submit', async (event) => {
   }
 });
 
-function changeDuesDate(day) {
-  if (!day || day > state.today) {
-    dateInput.value = state.duesDay;
-    duesDesktopDay.value = state.duesMode === 'all' ? state.duesDay : state.today;
-    report(byId('global-error'), 'আজকের বা আগের একটি তারিখ বাছুন।', true);
-    return;
-  }
-  if (state.duesMode === 'today' && day === state.today) return;
-  state.duesDay = dateInput.value = day;
-  report(byId('global-error'), '');
-  report(status, '');
-  changeDuesMode('all');
-}
-
-dateInput.addEventListener('change', () => changeDuesDate(dateInput.value));
-duesDesktopDay.addEventListener('change', () => changeDuesDate(duesDesktopDay.value));
 byId('minimum-due').addEventListener('input', renderDues);
 byId('dues-search').addEventListener('input', renderDues);
 const duesModes = document.querySelectorAll('[data-dues-mode]');
@@ -825,12 +905,12 @@ function changeDuesMode(mode) {
   state.duesMode = mode;
   duesModes.forEach((option) => option.setAttribute('aria-pressed', String(option.dataset.duesMode === mode)));
   changeView('dues');
-  renderDues();
 }
 duesModes.forEach((button) => button.addEventListener('click', () => changeDuesMode(button.dataset.duesMode)));
 byId('history-search').addEventListener('input', renderHistoryBuyers);
-byId('change-history-buyer').addEventListener('click', () => {
-  changeView('dues');
+byId('change-history-buyer').addEventListener('click', async () => {
+  await changeView('dues');
+  if (state.view !== 'dues') return;
   const row = byId('dues-rows').querySelector('[data-action="history"][data-buyer="' + state.historyBuyer + '"]');
   (row || byId('dues-search')).focus();
 });
@@ -841,23 +921,49 @@ byId('clear-history-day').addEventListener('click', () => {
   byId('history-day').focus();
 });
 
-try {
+async function startLedger() {
+  const demoMode = browserDemo || serverDemo;
+  if (!serverDemo) {
+    navigator.serviceWorker?.register(new URL('./sw.js', import.meta.url)).catch(() => {});
+    offline.listen();
+  }
+  if (browserDemo) await offline.prepare();
+  if (!demoMode) {
+    const { initWorkspace } = await import('./workspace.js');
+    const user = await initWorkspace(api);
+    if (!user) return;
+    await offline.prepare(user);
+    state.permissions = user.role === 'assistant' ? user.permissions : null;
+    for (const control of document.querySelectorAll('[data-allow]')) {
+      control.classList.toggle('permission-hidden', !may(...control.dataset.allow.split(' ')));
+    }
+    if (!may('buyers', 'corrections')) record.elements.openingAmount.disabled = true;
+    if (!may('sales') && !may('payments')) byId('entry').hidden = true;
+    else if (!may('sales')) changeKind('payment');
+  }
+  byId('ledger-sidebar').hidden = byId('ledger-main').hidden = false;
   const { shops, day, demo } = await api('shops');
   state.shop = shops[0].id;
   state.today = day;
   state.day = day;
-  state.duesDay = day;
   state.debtDay = day;
-  dateInput.value = day;
-  dateInput.max = day;
-  duesDesktopDay.value = day;
-  duesDesktopDay.max = day;
   debtDayInput.value = day;
   debtDayInput.max = day;
   byId('history-day').max = day;
   byId('mode').hidden = !demo;
-  byId('mode').textContent = document.documentElement.hasAttribute('data-browser-demo') ? 'ডেমো · এন্ট্রি এই ব্রাউজারে থাকে' : 'ডেমো ডেটাবেস';
+  byId('mode').textContent = browserDemo ? 'স্থানীয় খাতা' : 'ডেমো ডেটাবেস';
+  if (!serverDemo) navigator.storage?.persist?.().catch(() => {});
   await refresh();
-} catch (error) {
+}
+
+document.addEventListener('ledger-sync', ({ detail }) => {
+  if (state.buyer && detail.buyers[state.buyer.id]) state.buyer.id = detail.buyers[state.buyer.id];
+  state.historyBuyer = detail.buyers[state.historyBuyer] ?? state.historyBuyer;
+  if (state.shop) refreshLedger();
+});
+
+try { await startLedger(); }
+catch (error) {
+  byId('ledger-main').hidden = false;
   report(byId('global-error'), error.message, true);
 }

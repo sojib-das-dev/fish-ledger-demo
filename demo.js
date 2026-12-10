@@ -1,11 +1,11 @@
-import { today, requireValue, name, date, units, saleAmounts, mobileNumber, ledgerNote } from './ledger-values.js?v=7e03f87';
+import { today, requireValue, name, date, units, saleAmounts, mobileNumber, ledgerNote } from './ledger-values.js';
 
 const storageKey = 'jonoseba-ledger-demo-v1';
 const kinds = ['opening', 'sale', 'payment'];
 const signedAmount = (item) => item.kind === 'payment' ? -item.amount : item.amount;
 const nextId = (items) => items.reduce((max, item) => Math.max(max, item.id), 0) + 1;
 
-function sampleLedger() {
+export function sampleLedger() {
   const day = today();
   const previousDay = new Date(Date.parse(day) - 86400000).toISOString().slice(0, 10);
   const buyers = [
@@ -22,7 +22,7 @@ function sampleLedger() {
     { id: 6, buyerId: 1, day, kind: 'payment', amount: 200000 },
     { id: 7, buyerId: 2, day, kind: 'sale', fish: 'ইলিশ', ...saleAmounts({ weight: 5, rate: 850 }) },
   ];
-  return { buyers, entries };
+  return { buyers, entries, debts: [] };
 }
 
 function readLedger(storage) {
@@ -61,12 +61,14 @@ function dashboard(data, day) {
     entries: data.entries.filter((item) => item.day === day && item.kind !== 'opening'),
     fish: [...new Set(data.entries.filter((item) => item.kind === 'sale' && item.fish).map((item) => item.fish))],
     latest: data.entries.findLast((item) => item.day <= day && item.kind !== 'opening') ?? null,
-    debts: data.debts.filter((item) => item.day === day),
+    debts: data.debts.filter((item) => item.day === day).map((item) => ({ ...item, paid: debtPaid(item) })),
     totalPayments: data.entries.reduce((sum, item) => sum + (item.kind === 'payment' && item.day <= day ? item.amount : 0), 0),
   };
 }
 
-function addEntry(data, buyerId, input) {
+const debtPaid = (debt) => (debt.payments ?? []).reduce((total, payment) => total + payment.amount, 0);
+
+function addEntry(data, buyerId, input, allocate, actor) {
   const { kind } = input;
   requireValue(kinds.includes(kind), 'লেনদেনের ধরন বাছুন।');
   const opening = data.entries.find((item) => item.buyerId === buyerId && item.kind === 'opening');
@@ -85,14 +87,18 @@ function addEntry(data, buyerId, input) {
   const amounts = kind === 'sale'
     ? { fish: name(input.fish, 'মাছের নাম', true) || null, ...saleAmounts(input) }
     : { amount: units(input.amount, 2, 'টাকার পরিমাণ', kind === 'opening') };
-  if (kind === 'opening' && opening) Object.assign(opening, { day, note, ...amounts });
-  else data.entries.push({ id: nextId(data.entries), buyerId, day, kind, note, ...amounts });
+  if (kind === 'opening' && opening) {
+    Object.assign(opening, { day, note, ...amounts });
+    return opening.id;
+  }
+  const id = allocate(data.entries);
+  const receipt = kind === 'payment' && actor ? { receiverId: actor.id, receiverName: actor.name } : {};
+  data.entries.push({ id, buyerId, day, kind, note, ...amounts, ...receipt });
+  return id;
 }
 
-export function demoApi(path, input, method = 'POST', storage = globalThis.localStorage) {
-  if (path === 'shops') return { day: today(), demo: true, shops: [{ id: 1 }] };
-  const [resource, key] = path.replace(/^shops\/1\//, '').split('/');
-  const data = readLedger(storage);
+export function browserLedger(data, path, input, method = 'POST', { allocate = nextId, actor } = {}) {
+  const [resource, key] = path.replace(/^shops\/\d+\//, '').split('/');
   const buyer = data.buyers.find((item) => item.id === Number(key ?? input?.buyerId));
   if (!input && resource.startsWith('dashboard?')) {
     return dashboard(data, date(new URLSearchParams(resource.split('?')[1]).get('day')));
@@ -100,21 +106,26 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
   if (!input && resource === 'history') {
     requireValue(buyer, 'পাইকার খুঁজে পাওয়া যায়নি।');
     return data.entries.filter((item) => item.buyerId === buyer.id).sort((a, b) =>
-      a.day.localeCompare(b.day) || Number(a.kind !== 'opening') - Number(b.kind !== 'opening') || a.id - b.id);
+      a.day.localeCompare(b.day) || Number(a.kind !== 'opening') - Number(b.kind !== 'opening'));
   }
   let result = {};
   if (resource === 'buyers' && !key && method === 'POST') {
     const label = name(input.name, 'পাইকারের নাম');
     const market = name(input.market, 'বাজারের নাম');
     requireValue(!data.buyers.some((item) => item.name === label && item.market === market), 'এই নাম ও বাজারে একজন পাইকার আছে।');
-    const id = nextId(data.buyers);
+    const id = allocate(data.buyers);
     const openingAmount = String(input.openingAmount ?? '').trim();
-    if (openingAmount) addEntry(data, id, { day: input.openingDay, kind: 'opening', amount: openingAmount, note: input.openingNote });
+    if (openingAmount) addEntry(data, id, { day: input.openingDay, kind: 'opening', amount: openingAmount, note: input.openingNote }, allocate, actor);
     data.buyers.push({ id, name: label, market, phone: null });
     result = { id };
   } else if (resource === 'buyers' && method === 'PATCH') {
     requireValue(buyer, 'পাইকার খুঁজে পাওয়া যায়নি।');
-    buyer.phone = mobileNumber(input.phone);
+    if (input.kind === 'buyer') {
+      const label = name(input.name, 'পাইকারের নাম');
+      const market = name(input.market, 'বাজার বা ঠিকানা');
+      requireValue(!data.buyers.some((item) => item.id !== buyer.id && item.name === label && item.market === market), 'এই নাম ও ঠিকানায় একজন পাইকার আছেন।');
+      Object.assign(buyer, { name: label, market });
+    } else buyer.phone = mobileNumber(input.phone);
   } else if (resource === 'entries' && method === 'PATCH') {
     const kind = input.kind === 'payment' ? 'payment' : 'sale';
     const item = data.entries.find((entry) => entry.id === Number(key) && entry.kind === kind);
@@ -134,12 +145,13 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
     data.entries = data.entries.filter((item) => item.buyerId !== buyer.id);
   } else if (resource === 'entries' && !key && method === 'POST') {
     requireValue(buyer, 'একজন পাইকার বাছুন।');
-    addEntry(data, buyer.id, input);
+    const id = addEntry(data, buyer.id, input, allocate, actor);
+    if (input.kind !== 'opening') result = { id };
   } else if (resource === 'debts' && !key && method === 'POST') {
     const day = date(input.day);
     const creditor = name(input.name, 'পাওনাদারের নাম');
     const amount = units(input.amount, 2, 'দেনার পরিমাণ');
-    const id = nextId(data.debts);
+    const id = allocate(data.debts);
     data.debts.push({ id, day, name: creditor, amount, note: ledgerNote(input.note) });
     result = { id };
   } else if (resource === 'debts' && key && method === 'PATCH') {
@@ -147,8 +159,14 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
     const amount = units(input.amount, 2, 'দেনার পরিমাণ', true);
     const debt = data.debts.find((item) => item.id === Number(key));
     requireValue(debt, 'দেনার এন্ট্রিটি পাওয়া যায়নি।');
+    requireValue(amount >= debtPaid(debt), 'পরিশোধিত টাকার চেয়ে নতুন অঙ্ক কম।');
     const note = input.note === undefined ? debt.note ?? '' : ledgerNote(input.note);
     Object.assign(debt, { name: creditor, amount, note });
+  } else if (resource === 'debts' && key && method === 'POST') {
+    const amount = units(input.amount, 2, 'পরিশোধের পরিমাণ');
+    const debt = data.debts.find((item) => item.id === Number(key) && item.day === (input.offlineDay ?? today()));
+    requireValue(debt && amount <= debt.amount - debtPaid(debt), 'আজকের দেনাটি পাওয়া যায়নি অথবা পরিশোধের অঙ্ক বাকি দেনার চেয়ে বেশি।');
+    (debt.payments ??= []).push({ amount, paidAt: new Date().toISOString() });
   } else if (resource === 'debts' && key && method === 'DELETE') {
     requireValue(input.confirmation === 'confirm', 'দেনা মুছতে নিশ্চিত করুন।');
     const debt = data.debts.find((item) => item.id === Number(key));
@@ -157,6 +175,13 @@ export function demoApi(path, input, method = 'POST', storage = globalThis.local
   } else {
     throw new Error('পাতাটি পাওয়া যায়নি।');
   }
-  storage.setItem(storageKey, JSON.stringify(data));
+  return result;
+}
+
+export function demoApi(path, input, method = 'POST', storage = globalThis.localStorage) {
+  if (path === 'shops') return { day: today(), demo: true, shops: [{ id: 1 }] };
+  const data = readLedger(storage);
+  const result = browserLedger(data, path, input, method);
+  if (input) storage.setItem(storageKey, JSON.stringify(data));
   return result;
 }

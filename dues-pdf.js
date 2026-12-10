@@ -19,7 +19,7 @@ function wrappedName(context, value, width) {
   return lines;
 }
 
-function createPage(heading, day, total, count) {
+function createPage(heading, day, total, count, business) {
   const canvas = document.createElement('canvas');
   const scale = 2;
   const { width, height, margin } = page;
@@ -31,7 +31,7 @@ function createPage(heading, day, total, count) {
   context.fillRect(0, 0, width, height);
   context.fillStyle = '#102a3d';
   context.font = 'bold 25px ' + font;
-  context.fillText('জনসেবা মৎস্য আড়ৎ', margin, 63);
+  context.fillText(business, margin, 63, width - margin * 2);
   context.font = '16px ' + font;
   context.fillText(heading + ' · ' + dateLabel.format(new Date(day)), margin, 93);
   context.fillStyle = '#e4f4f1';
@@ -49,9 +49,9 @@ function createPage(heading, day, total, count) {
   return { canvas, context };
 }
 
-function drawRows(rows, day, heading) {
+function drawRows(rows, day, heading, business) {
   const total = rows.reduce((sum, row) => sum + row.balance, 0);
-  const nextPage = () => createPage(heading, day, total, rows.length);
+  const nextPage = () => createPage(heading, day, total, rows.length, business);
   const canvases = [];
   let { canvas, context } = nextPage();
   let y = 192;
@@ -121,10 +121,10 @@ function encodePdf(images) {
   return new Blob(parts, { type: 'application/pdf' });
 }
 
-export async function downloadDuesPdf(rows, { day, todayOnly }) {
+export async function downloadDuesPdf(rows, { day, todayOnly, business = 'জনসেবা মৎস্য আড়ৎ' }) {
   const heading = todayOnly ? 'আজকের বাকি তালিকা' : 'সমস্ত বাকির তালিকা';
   const images = [];
-  for (const canvas of drawRows(rows, day, heading)) {
+  for (const canvas of drawRows(rows, day, heading, business)) {
     const image = await new Promise((resolve) => canvas.toBlob(resolve, 'image/jpeg', .93));
     if (!image) throw new Error('PDF তৈরি করা যায়নি। আবার চেষ্টা করুন।');
     images.push({ width: canvas.width, height: canvas.height, bytes: await image.arrayBuffer() });
